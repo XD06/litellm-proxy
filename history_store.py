@@ -339,7 +339,11 @@ class RequestHistoryStore:
               started_at INTEGER NOT NULL DEFAULT 0,
               finished_at INTEGER NOT NULL DEFAULT 0,
               error TEXT NOT NULL DEFAULT '',
-              routing_trace TEXT NOT NULL DEFAULT ''
+              routing_trace TEXT NOT NULL DEFAULT '',
+              -- 1 when the record was closed without a matching start (its
+              -- request_id was missing from the in-flight table). The row is
+              -- then a stub: duration/attempts/trace are unknown, not zero.
+              synthetic INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS attempts (
@@ -446,6 +450,7 @@ class RequestHistoryStore:
                 "reasoning_effort": "TEXT NOT NULL DEFAULT ''",
                 "first_byte_ms": "INTEGER NOT NULL DEFAULT 0",
                 "routing_trace": "TEXT NOT NULL DEFAULT ''",
+                "synthetic": "INTEGER NOT NULL DEFAULT 0",
             },
         )
         RequestHistoryStore._ensure_columns(
@@ -728,8 +733,9 @@ class RequestHistoryStore:
               output_tokens, reasoning_tokens, total_tokens, cost_usd, cost_status,
               pricing_source, pricing_snapshot, client_ip, client_ip_source, user_agent,
               client_key_id, client_key_name, client_key_masked,
-              request_bytes, request_profile, reasoning_effort, started_at, finished_at, error, routing_trace
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              request_bytes, request_profile, reasoning_effort, started_at, finished_at, error, routing_trace,
+              synthetic
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 request_id,
@@ -766,6 +772,7 @@ class RequestHistoryStore:
                 finished_at,
                 str(item.get("error") or "")[:500],
                 json.dumps(item.get("routing_trace") or [], ensure_ascii=False),
+                1 if item.get("synthetic") else 0,
             ),
         )
         conn.execute("DELETE FROM attempts WHERE request_id = ?", (request_id,))
@@ -2463,6 +2470,8 @@ class RequestHistoryStore:
         }
         if "reasoning_effort" in row.keys():
             out["reasoning_effort"] = str(row["reasoning_effort"] or "")
+        if "synthetic" in row.keys() and int(row["synthetic"] or 0):
+            out["synthetic"] = True
         if "client_key_id" in row.keys():
             ck_id = int(row["client_key_id"] or 0)
             ck_name = str(row["client_key_name"] or "")

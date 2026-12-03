@@ -533,6 +533,46 @@ class ObservabilityTests(unittest.TestCase):
         self.assertIn("First eligible candidate", finished["attempts"][0]["routing_explanation"]["selected"])
         self.assertIsNone(obs.get_request("missing"))
 
+    def test_request_end_without_start_is_marked_synthetic(self):
+        # A close with no matching start (reset during flight, lifecycle
+        # mismatch) must not masquerade as a normal "0ms / 0 attempts" record:
+        # that is what made a real provider error look like a routing failure.
+        obs = ProxyObservability({"observability": {"recent_requests_limit": 10}})
+
+        obs.record_request_end(
+            "req-orphan",
+            status_code=502,
+            error="硅基流动:unknown_exception:UnicodeEncodeError",
+        )
+        detail = obs.get_request("req-orphan")
+
+        self.assertTrue(detail["synthetic"])
+        self.assertEqual(detail["attempts"], [])
+        self.assertEqual(detail["duration_ms"], 0)
+
+    def test_synthetic_flag_survives_history_round_trip(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "history.sqlite3")
+        cfg = {
+            "observability": {
+                "history": {
+                    "enabled": True,
+                    "path": path,
+                    "sync_mode": True,
+                    "retention_days": 30,
+                },
+                "recent_requests_limit": 10,
+            }
+        }
+        obs = ProxyObservability(cfg)
+
+        obs.record_request_end("req-orphan-db", status_code=502, error="orphan")
+        detail = obs.get_request("req-orphan-db")
+
+        self.assertTrue(detail["synthetic"])
+        self.assertEqual(detail["attempts"], [])
+
     def test_routing_summary_explains_recovered_request(self):
         obs = ProxyObservability({"observability": {"recent_requests_limit": 10}})
         obs.record_request_start(

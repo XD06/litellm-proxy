@@ -1633,6 +1633,8 @@ const dict = {
   "req.recovered_count": { en: "Recovered after {count}", zh: "失败 {count} 次后恢复" },
   "req.attempts": { en: "Attempts", zh: "尝试" },
   "req.no_attempts": { en: "No attempts recorded", zh: "没有上游尝试记录" },
+  "req.synthetic_record": { en: "Incomplete record", zh: "记录不完整" },
+  "req.synthetic_record_desc": { en: "The request finished without a matching start record, so attempts and duration are unknown rather than zero.", zh: "该请求结束时未找到对应的开始记录，尝试与耗时未知（并非 0）。" },
   "req.key_number": { en: "Key {index}", zh: "Key {index}" },
   "req.key_unknown": { en: "an available key", zh: "可用密钥" },
   "req.no_attempts_desc": { en: "The request ended before any provider or key was called.", zh: "请求在调用任何提供商或密钥前结束。" },

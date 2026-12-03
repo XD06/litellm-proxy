@@ -5136,6 +5136,25 @@ def do_stream(
 
 import admin_routes
 
+
+def _header_safe(value) -> str:
+    """Return a header value the http.server latin-1 encoder accepts.
+
+    ``BaseHTTPRequestHandler`` encodes header values as latin-1, so a non-ASCII
+    provider or model name (e.g. "硅基流动") raises ``UnicodeEncodeError`` from
+    ``send_header`` *after* the status line is already buffered. That corrupts
+    the whole response: the client reads the stale status line and its
+    ``Content-Length``, so it sees ``200`` plus a truncated body. Trace headers
+    are optional decoration, so escape the value instead of failing the request.
+    The dashboard decodes the ``\\uXXXX`` form back to the original text.
+    """
+    text = str(value if value is not None else "")
+    try:
+        text.encode("latin-1")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("unicode_escape").decode("ascii")
+
 class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
     def setup(self):
         super().setup()
@@ -5161,11 +5180,11 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         """Inject routing trace headers so the dashboard Playground can display
         which provider/key was selected for this request."""
         try:
-            self.send_header("X-Route-Provider", str(attempt.provider))
-            self.send_header("X-Route-Key", str(key_masked or ""))
-            self.send_header("X-Route-Format", str(attempt.upstream_format))
-            self.send_header("X-Route-Model", str(getattr(attempt, "provider_model", "")))
-            self.send_header("X-Route-Attempt", str(attempt.attempt_no))
+            self.send_header("X-Route-Provider", _header_safe(attempt.provider))
+            self.send_header("X-Route-Key", _header_safe(key_masked))
+            self.send_header("X-Route-Format", _header_safe(attempt.upstream_format))
+            self.send_header("X-Route-Model", _header_safe(getattr(attempt, "provider_model", "")))
+            self.send_header("X-Route-Attempt", _header_safe(attempt.attempt_no))
         except Exception:
             pass
 
@@ -5188,11 +5207,13 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 self.send_header("ETag", response_etag)
             if extra_headers:
                 for k, v in extra_headers.items():
-                    self.send_header(k, v)
+                    self.send_header(k, _header_safe(v))
             self.end_headers()
             self.wfile.write(b)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            # Client disconnected while receiving the response.
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, UnicodeEncodeError):
+            # Client disconnected while receiving the response. UnicodeEncodeError
+            # is a ValueError, not an OSError, and would otherwise escape to the
+            # caller after the status line was already buffered.
             pass
 
     def _resp_bytes(self, data: bytes, *, content_type: str, status: int = 200, extra_headers=None):
@@ -5205,10 +5226,12 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 self.send_header("Cache-Control", "no-store")
             if extra_headers:
                 for k, v in extra_headers.items():
-                    self.send_header(k, v)
+                    self.send_header(k, _header_safe(v))
             self.end_headers()
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, UnicodeEncodeError):
+            # Same as _resp_json: UnicodeEncodeError is a ValueError and would
+            # otherwise escape after the status line was already buffered.
             pass
 
     def _resp_icons(self, endpoint: str):
@@ -5446,6 +5469,15 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         try:
             if observability is not None and observability.is_request_active(request_id):
                 observability.record_request_end(request_id, status_code=502, error=err_msg)
+        except Exception:
+            pass
+        try:
+            # A handler can raise after the status line and headers were already
+            # buffered (e.g. an unencodable header value). Flush that away first:
+            # otherwise this 502 is appended to the half-written response and the
+            # client parses the stale status line plus its Content-Length, so it
+            # sees e.g. "200 OK" with a truncated body instead of a clean error.
+            self._headers_buffer = []
         except Exception:
             pass
         try:

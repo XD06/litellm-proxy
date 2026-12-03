@@ -276,6 +276,41 @@ class AuxEndpointHandlerTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIn("No eligible upstream candidate", body["error"]["message"])
 
+    def test_non_ascii_provider_name_does_not_corrupt_response(self):
+        # Regression: a CJK provider name raised UnicodeEncodeError inside
+        # _resp_json *after* the status line was buffered, so the client saw
+        # "200 OK" plus a truncated body instead of the real payload.
+        fake_router = FakeRouter([_attempt(provider="硅基流动")])
+        fake_client = FakeClient([
+            {"object": "list", "data": [{"embedding": [0.1], "index": 0}]},
+        ])
+        with patch.object(sse2json, "ROUTER", fake_router), patch.object(
+            sse2json, "UPSTREAM_CLIENT", fake_client
+        ), patch.object(sse2json, "CONFIG", self._config()):
+            status, provider_header, body = self.run_post(
+                "/v1/embeddings", {"model": "client-model", "input": "hi"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["data"][0]["embedding"], [0.1])
+        self.assertEqual(provider_header, "\\u7845\\u57fa\\u6d41\\u52a8")
+
+
+class HeaderSanitization(unittest.TestCase):
+    """HTTP headers are latin-1; non-ASCII provider/model names must be escaped."""
+
+    def test_ascii_value_is_unchanged(self):
+        self.assertEqual(sse2json._header_safe("siliconflow"), "siliconflow")
+        self.assertEqual(sse2json._header_safe(None), "")
+        self.assertEqual(sse2json._header_safe(7), "7")
+
+    def test_non_latin1_value_is_escaped_and_encodable(self):
+        escaped = sse2json._header_safe("硅基流动")
+        self.assertEqual(escaped, "\\u7845\\u57fa\\u6d41\\u52a8")
+        escaped.encode("latin-1")  # must not raise
+
+    def test_ascii_prefix_survives_escaping(self):
+        self.assertEqual(sse2json._header_safe("grok公益"), "grok\\u516c\\u76ca")
+
 
 if __name__ == "__main__":
     unittest.main()

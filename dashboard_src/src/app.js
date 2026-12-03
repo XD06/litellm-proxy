@@ -12108,7 +12108,7 @@ import {
       ${renderUsageComposition(detail)}
       <section class="request-attempts-section">
         <h3 class="drawer-section-title request-attempts-title"><span>${escapeHtml(t("req.attempts"))}</span><strong>${escapeHtml(fmtInt(attempts.length))}</strong></h3>
-        ${renderAttemptsTable(attempts)}
+        ${renderAttemptsTable(attempts, detail)}
       </section>
       ${renderRequestMetadata(detail)}
     `);
@@ -12408,8 +12408,16 @@ import {
     `;
   }
 
-  function renderAttemptsTable(attempts) {
-    if (!attempts.length) return `<div class="request-attempts-empty">${iconSvg("info")}<span><strong>${escapeHtml(t("req.no_attempts"))}</strong><small>${escapeHtml(t("req.no_attempts_desc"))}</small></span></div>`;
+  function renderAttemptsTable(attempts, detail = {}) {
+    if (!attempts.length) {
+      // A "synthetic" record was closed without a matching start: attempts and
+      // duration are unknown, not zero, so say so instead of implying the
+      // request stopped before reaching any provider.
+      const synthetic = Boolean(detail?.synthetic);
+      const title = synthetic ? t("req.synthetic_record") : t("req.no_attempts");
+      const desc = synthetic ? t("req.synthetic_record_desc") : t("req.no_attempts_desc");
+      return `<div class="request-attempts-empty">${iconSvg("info")}<span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(desc)}</small></span></div>`;
+    }
     return `
       <div class="attempt-table-scroll">
         <table class="attempt-data-table">
@@ -15062,15 +15070,27 @@ return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g
     }
   }
 
+  function pgDecodeRouteHeader(value) {
+    // HTTP headers are latin-1; the proxy escapes non-ASCII provider/model
+    // names as \uXXXX so a CJK name cannot corrupt the response body. Decode
+    // that form back for display (JSON.parse also handles surrogate pairs).
+    if (!value || value.indexOf("\\u") === -1) return value;
+    try {
+      return JSON.parse(`"${value}"`);
+    } catch (_e) {
+      return value;
+    }
+  }
+
   function pgExtractRouteHeaders(resp) {
-    const provider = resp.headers.get("x-route-provider");
+    const provider = pgDecodeRouteHeader(resp.headers.get("x-route-provider"));
     if (!provider) return null;
     return {
       provider,
       keyIndex: null,
       keyMasked: resp.headers.get("x-route-key") || null,
       upstreamFormat: resp.headers.get("x-route-format") || null,
-      providerModel: resp.headers.get("x-route-model") || null,
+      providerModel: pgDecodeRouteHeader(resp.headers.get("x-route-model")) || null,
       attemptNo: resp.headers.get("x-route-attempt") || null,
     };
   }

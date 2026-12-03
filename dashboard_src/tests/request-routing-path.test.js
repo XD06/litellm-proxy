@@ -115,7 +115,8 @@ assert.match(requestDetail, /function requestErrorEvidenceSummary[\s\S]*JSON\.pa
 assert.match(requestDetail, /outcome === "direct_success"[\s\S]*return ""/, "direct success must stay compact without a redundant failure panel");
 assert.match(requestDetail, /recovered \? "warn" : "bad"/, "recovered requests and failed requests must use different issue tones");
 assert.match(requestDetail, /usage\.total_tokens <= 0[\s\S]*usage-empty-state/, "zero-usage requests must use a compact empty state");
-assert.match(requestDetail, /request-attempts-empty[\s\S]*req\.no_attempts_desc/, "requests without attempts must explain why the attempt table is empty");
+assert.match(requestDetail, /request-attempts-empty[\s\S]*escapeHtml\(desc\)/, "requests without attempts must explain why the attempt table is empty");
+assert.match(requestDetail, /synthetic \? t\("req\.synthetic_record_desc"\)/, "a synthetic record must say attempts are unknown, not zero");
 assert.match(styles, /#detailDrawer \.request-issue-panel[\s\S]*request-issue-facts[\s\S]*request-issue-evidence[\s\S]*request-issue-action/, "failure locator styling must preserve facts, evidence, and recovery action hierarchy");
 assert.match(styles, /#detailDrawer \.request-result-message[\s\S]*border:\s*1px solid/, "routing summaries must use a complete hairline border");
 assert.doesNotMatch(styles, /#detailDrawer \.request-result-message\s*\{[^}]*border-left:/, "routing summaries must not use a heavy side stripe");

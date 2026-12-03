@@ -6749,6 +6749,14 @@
 				en: "No attempts recorded",
 				zh: "没有上游尝试记录"
 			},
+			"req.synthetic_record": {
+				en: "Incomplete record",
+				zh: "记录不完整"
+			},
+			"req.synthetic_record_desc": {
+				en: "The request finished without a matching start record, so attempts and duration are unknown rather than zero.",
+				zh: "该请求结束时未找到对应的开始记录，尝试与耗时未知（并非 0）。"
+			},
 			"req.key_number": {
 				en: "Key {index}",
 				zh: "Key {index}"
@@ -16033,19 +16041,19 @@
 			const owners = [];
 			keys.forEach((entry) => {
 				if (!entry || typeof entry !== "object") return;
+				const keyId = String(entry.key_id || "");
+				const masked = maskedById[keyId] || "";
+				if (!masked) return;
 				const models = Array.isArray(entry.models) ? entry.models.map((m) => String(m || "").trim()) : [];
 				const canonicalMap = entry.canonical_map && typeof entry.canonical_map === "object" ? entry.canonical_map : {};
 				const rawHit = raw && models.includes(raw) || raw && Object.values(canonicalMap).some((v) => String(v || "").trim() === raw);
 				const canonicalHit = canonical && Object.keys(canonicalMap).some((k) => String(k || "").trim() === canonical);
-				if (rawHit || canonicalHit) {
-					const keyId = String(entry.key_id || "");
-					owners.push({
-						key_index: Number(entry.key_index || 0),
-						key_id: keyId,
-						masked: maskedById[keyId] || "",
-						status: String(entry.status || "")
-					});
-				}
+				if (rawHit || canonicalHit) owners.push({
+					key_index: Number(entry.key_index || 0),
+					key_id: keyId,
+					masked,
+					status: String(entry.status || "")
+				});
 			});
 			owners.sort((a, b) => a.key_index - b.key_index);
 			return {
@@ -16061,9 +16069,9 @@
       ${keyOwnerInfo.owners.map((owner) => `
         <button type="button" class="model-map-key-chip" data-model-map-key-chip="${escapeHtml(owner.key_index)}"
           aria-pressed="false"
-          title="${escapeHtml(`${t("modal.key_owner_title")} · ${owner.masked || owner.key_id} · ${owner.status}`)}">
+          title="${escapeHtml(`${t("modal.key_owner_title")} · ${owner.masked} · ${owner.status}`)}">
           <span class="mono">#${escapeHtml(owner.key_index)}</span>
-          <small>${escapeHtml(owner.masked || owner.key_id)}</small>
+          <small>${escapeHtml(owner.masked)}</small>
         </button>
       `).join("")}
     </div>`;
@@ -19106,7 +19114,7 @@
       ${renderUsageComposition(detail)}
       <section class="request-attempts-section">
         <h3 class="drawer-section-title request-attempts-title"><span>${escapeHtml(t("req.attempts"))}</span><strong>${escapeHtml(fmtInt(attempts.length))}</strong></h3>
-        ${renderAttemptsTable(attempts)}
+        ${renderAttemptsTable(attempts, detail)}
       </section>
       ${renderRequestMetadata(detail)}
     `);
@@ -19376,8 +19384,13 @@
       </section>
     `;
 		}
-		function renderAttemptsTable(attempts) {
-			if (!attempts.length) return `<div class="request-attempts-empty">${iconSvg("info")}<span><strong>${escapeHtml(t("req.no_attempts"))}</strong><small>${escapeHtml(t("req.no_attempts_desc"))}</small></span></div>`;
+		function renderAttemptsTable(attempts, detail = {}) {
+			if (!attempts.length) {
+				const synthetic = Boolean(detail?.synthetic);
+				const title = synthetic ? t("req.synthetic_record") : t("req.no_attempts");
+				const desc = synthetic ? t("req.synthetic_record_desc") : t("req.no_attempts_desc");
+				return `<div class="request-attempts-empty">${iconSvg("info")}<span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(desc)}</small></span></div>`;
+			}
 			return `
       <div class="attempt-table-scroll">
         <table class="attempt-data-table">
@@ -21629,15 +21642,23 @@
 				if (stopBtn) stopBtn.hidden = true;
 			}
 		}
+		function pgDecodeRouteHeader(value) {
+			if (!value || value.indexOf("\\u") === -1) return value;
+			try {
+				return JSON.parse(`"${value}"`);
+			} catch (_e) {
+				return value;
+			}
+		}
 		function pgExtractRouteHeaders(resp) {
-			const provider = resp.headers.get("x-route-provider");
+			const provider = pgDecodeRouteHeader(resp.headers.get("x-route-provider"));
 			if (!provider) return null;
 			return {
 				provider,
 				keyIndex: null,
 				keyMasked: resp.headers.get("x-route-key") || null,
 				upstreamFormat: resp.headers.get("x-route-format") || null,
-				providerModel: resp.headers.get("x-route-model") || null,
+				providerModel: pgDecodeRouteHeader(resp.headers.get("x-route-model")) || null,
 				attemptNo: resp.headers.get("x-route-attempt") || null
 			};
 		}

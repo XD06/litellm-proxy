@@ -713,7 +713,12 @@ class ProxyObservability:
                 self._counters["requests_failed"] += 1
 
             if active is None:
-                active = {"request_id": request_id, "started_at": now, "attempts": []}
+                # No matching record_request_start. The row is then a stub: its
+                # duration/attempts/trace are unknown rather than zero, so mark
+                # it instead of presenting it as a normal request (a reset or a
+                # start/end lifecycle mismatch would otherwise look like
+                # "0ms, 0 attempts, unknown endpoint" with a real provider error).
+                active = {"request_id": request_id, "started_at": now, "attempts": [], "synthetic": True}
             duration_ms = int((now - float(active.get("started_at") or now)) * 1000)
             for attempt_item in active.get("attempts") or []:
                 if str(attempt_item.get("cost_status") or "") != "pending":
@@ -762,6 +767,8 @@ class ProxyObservability:
                 "attempts": list(active.get("attempts") or []),
                 "finished_at": int(now),
             }
+            if active.get("synthetic"):
+                recent_item["synthetic"] = True
             trace = active.get("_routing_trace")
             if trace is not None and callable(getattr(trace, "snapshot", None)):
                 recent_item["routing_trace"] = trace.snapshot()
