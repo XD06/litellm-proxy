@@ -473,20 +473,38 @@ class UpstreamRouter:
         if error_type in ("client_error", "provider_compat", "empty_visible_output") and cooldown_scope == "none":
             return
 
+        # Operator override: this provider must stay eligible after failures.
+        # Counters keep incrementing so health scores, statistics and the audit
+        # trail stay truthful; only the eligibility timers are suppressed.
+        # Credential failures (401/402) deliberately keep their ladder: a dead
+        # key is not "cooling down", and retrying it forever would waste an
+        # attempt on every request.
+        skip_cooldown = bool(
+            ((self.cfg.get("providers") or {}).get(attempt.provider) or {}).get("skip_cooldown")
+        )
+        credential_failure = error_type in ("key_invalid", "quota_or_balance") and cooldown_scope in ("key", "key_provider")
+
         with self._lock:
             ks = self._keys_state.setdefault((attempt.provider, attempt.key_index), _KeyState())
             ks.fails += 1
-            if error_type in ("key_invalid", "quota_or_balance") and cooldown_scope in ("key", "key_provider"):
+            if credential_failure:
                 ks.credential_fails = int(getattr(ks, "credential_fails", 0)) + 1
                 cooldown_s, ladder_disable = self._credential_failure_ladder_decision(ks.credential_fails)
                 disable_key = bool(error_type == "key_invalid" and ladder_disable)
             if transient_key_failure and not disable_key:
                 ks.transient_fails = int(getattr(ks, "transient_fails", 0)) + 1
                 cooldown_s, disable_key = self._key_failure_ladder_decision(ks.transient_fails, cooldown_s)
+
+            suppressed = skip_cooldown and not credential_failure
+            if suppressed:
+                cooldown_s = 0
+                disable_key = False
+                provider_cooldown_s = 0
+
             until = now + max(0, cooldown_s)
             if disable_key:
                 ks.disabled_until = max(ks.disabled_until, until)
-            else:
+            elif not suppressed:
                 ks.cooldown_until = max(ks.cooldown_until, until)
 
             # 429 is usually key/quota scoped. Do not cool down the whole provider,

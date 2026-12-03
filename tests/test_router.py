@@ -2044,6 +2044,58 @@ class RouterTests(unittest.TestCase):
         self.assertGreaterEqual(disabled["disabled_remaining_s"], 3500)
         self.assertFalse(disabled["available"])
 
+    def test_skip_cooldown_keeps_provider_eligible_after_failures(self):
+        cfg = base_config()
+        cfg["retry"]["key_failure_ladder_s"] = [10, 60, 3600]
+        cfg["providers"]["alpha"]["skip_cooldown"] = True
+        router = UpstreamRouter(cfg)
+        failed_attempt = Attempt(
+            request_id="req-skip-cooldown",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="any-model",
+            upstream_format="chat_completions",
+        )
+
+        # Enough failures to cool a normal provider down and then disable it.
+        for _ in range(5):
+            result = router.report_failure(failed_attempt, error_type="server_error", http_status=502)
+
+        provider = router.snapshot()["providers"]["alpha"]
+        self.assertEqual(provider["keys"][0]["cooldown_remaining_s"], 0)
+        self.assertEqual(provider["keys"][0]["disabled_remaining_s"], 0)
+        self.assertEqual(provider["cooldown_remaining_s"], 0)
+        self.assertTrue(provider["keys"][0]["available"])
+        # Failures are still counted so health scores and statistics stay truthful.
+        self.assertEqual(provider["keys"][0]["fails"], 5)
+        self.assertEqual(result["action"], "observed")
+
+    def test_skip_cooldown_still_applies_credential_ladder(self):
+        # A dead credential is not "cooling down": 401/402 must keep their ladder.
+        cfg = base_config()
+        cfg["providers"]["alpha"]["skip_cooldown"] = True
+        router = UpstreamRouter(cfg)
+        failed_attempt = Attempt(
+            request_id="req-skip-cooldown-cred",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="any-model",
+            upstream_format="chat_completions",
+        )
+
+        router.report_failure(failed_attempt, error_type="key_invalid", http_status=401)
+
+        key_state = router.snapshot()["providers"]["alpha"]["keys"][0]
+        self.assertGreaterEqual(key_state["cooldown_remaining_s"], 3500)
+
     def test_transient_key_cooldown_falls_back_then_returns_to_priority_provider(self):
         cfg = base_config()
         cfg["routing"]["provider_select"] = "priority_failover"

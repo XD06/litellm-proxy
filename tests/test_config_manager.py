@@ -63,6 +63,14 @@ class ConfigManagerTests(unittest.TestCase):
         self.assertGreater(after, before)
         self.assertEqual(manager.snapshot()["revision_epoch_ms"], epoch)
 
+    def test_skip_cooldown_flag_is_accepted_and_coerced(self):
+        _config_path, overlay_path = self.temp_paths()
+        manager = config_manager.RuntimeConfigManager(base_config(), overlay_path=overlay_path)
+
+        manager.update_provider("alpha", {"skip_cooldown": 1})
+
+        self.assertIs(manager.config["providers"]["alpha"]["skip_cooldown"], True)
+
     def test_load_config_applies_runtime_overlay_before_env(self):
         config_path, overlay_path = self.temp_paths()
         with open(overlay_path, "w", encoding="utf-8") as f:

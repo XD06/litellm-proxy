@@ -226,6 +226,7 @@ LiteLLM Proxy 是一个基于 Python 的**格式感知 LLM API 代理**，位于
 - **候选去重**：同一 `provider + key_index + upstream_format` 不会在同一请求中重试
 - **Retry-After 尊重**：429 响应的 `Retry-After` 头优先于配置冷却时间
 - **密钥失效梯子**：同一密钥连续失败时，冷却时间按 `key_failure_ladder_s` 递增（默认 `[10, 60, 3600]`）
+- **跳过冷却（`providers.{name}.skip_cooldown`）**：开启后该供应商及其密钥的失败**不写入冷却、也不触发阶梯禁用**，下次请求仍按 `priority` 正常参与排序；失败计数、健康分与审计照常记录（`state_action.action` 为 `observed` 而非 `cooldown`）。凭证失效（`401`/`402`）不受影响，仍走 `credential_failure_ladder_s` 并在超出阶梯后禁用该 key。控制台路径：供应商 → 配置 → 高级行为 → 跳过冷却。
 
 ### 4.4 同密钥瞬时重试
 

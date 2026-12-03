@@ -8357,7 +8357,7 @@ import {
           <section class="provider-routing-card provider-config-card">
             <div class="provider-routing-head">
               <h3>${iconSvg("brain")}<span>${escapeHtml(t("prov.config.behavior_title"))}</span></h3>
-              <span class="provider-routing-head-meta"><span class="badge neutral">${escapeHtml(t("prov.config.items", { count: 4 }))}</span></span>
+              <span class="provider-routing-head-meta"><span class="badge neutral">${escapeHtml(t("prov.config.items", { count: 5 }))}</span></span>
             </div>
             <div class="provider-config-rows">
               ${providerConfigSwitchRow(
@@ -8374,6 +8374,11 @@ import {
                 "prov.config.assume_unknown",
                 "prov.config.assume_unknown_tip",
                 providerFlagSwitch(name, "assume_supports_unknown_models", "prov.config.assume_unknown", Boolean(provider.assume_supports_unknown_models)),
+              )}
+              ${providerConfigSwitchRow(
+                "prov.config.skip_cooldown",
+                "prov.config.skip_cooldown_tip",
+                providerFlagSwitch(name, "skip_cooldown", "prov.config.skip_cooldown", Boolean(provider.skip_cooldown)),
               )}
               <div class="provider-config-row">
                 <div class="provider-config-row-text">
@@ -11595,6 +11600,7 @@ import {
           force_reasoning_content: "prov.config.force_reasoning",
           force_anthropic_thinking: "prov.config.force_thinking",
           assume_supports_unknown_models: "prov.config.assume_unknown",
+          skip_cooldown: "prov.config.skip_cooldown",
         }[field] || field;
         await runOptimisticConfigAction(
           toggle,

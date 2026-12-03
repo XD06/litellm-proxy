@@ -901,17 +901,20 @@ class RuntimeConfigManager:
             "static_models",
             "skip_idle_probe",
             "skip_patrol_probe",
+            "skip_cooldown",
         }
         clean: Dict[str, Any] = {}
         for key, value in patch.items():
             if key not in allowed:
                 raise ConfigValidationError(f"unsupported provider field: {key}")
             clean[key] = copy.deepcopy(value)
-        # Coerce skip_probe flags to booleans.
+        # Coerce skip_probe / skip_cooldown flags to booleans.
         if "skip_idle_probe" in clean:
             clean["skip_idle_probe"] = bool(clean["skip_idle_probe"])
         if "skip_patrol_probe" in clean:
             clean["skip_patrol_probe"] = bool(clean["skip_patrol_probe"])
+        if "skip_cooldown" in clean:
+            clean["skip_cooldown"] = bool(clean["skip_cooldown"])
         if "base_url" in clean and not str(clean.get("base_url") or "").strip():
             raise ConfigValidationError("base_url cannot be empty")
         if "site_url" in clean:

@@ -516,6 +516,8 @@ const dict = {
   "prov.config.force_thinking_tip": { en: "Anthropic thinking mode may require content[].thinking on history; DeepSeek Anthropic endpoints need this.", zh: "Anthropic 思考模式可能要求历史 content[].thinking；DeepSeek Anthropic 端点需要。" },
   "prov.config.assume_unknown": { en: "Assume unknown models", zh: "假设支持未知模型" },
   "prov.config.assume_unknown_tip": { en: "Keep routing when model discovery fails; more forgiving, but may send doomed requests.", zh: "模型发现失败时仍参与路由；更容错，但可能误发请求。" },
+  "prov.config.skip_cooldown": { en: "Skip cooldown", zh: "跳过冷却" },
+  "prov.config.skip_cooldown_tip": { en: "Failures never cool this provider down or disable its keys, so it keeps its priority slot. Credential failures (401/402) still disable the key.", zh: "失败不冷却、也不触发阶梯禁用，该供应商始终按优先级参与排序；401/402 这类凭证失效仍会禁用该密钥。" },
   "prov.config.forward_headers": { en: "Forward client headers", zh: "透传客户端头" },
   "prov.config.forward_headers_tip": { en: "Comma-separated header whitelist forwarded to the upstream as-is.", zh: "逗号分隔的 header 白名单，命中时原样转发给上游。" },
   "prov.config.savebar_hint_on": { en: "Switches apply instantly", zh: "开关即时生效" },

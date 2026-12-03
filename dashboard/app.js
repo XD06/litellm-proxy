@@ -2505,6 +2505,14 @@
 				en: "Keep routing when model discovery fails; more forgiving, but may send doomed requests.",
 				zh: "模型发现失败时仍参与路由；更容错，但可能误发请求。"
 			},
+			"prov.config.skip_cooldown": {
+				en: "Skip cooldown",
+				zh: "跳过冷却"
+			},
+			"prov.config.skip_cooldown_tip": {
+				en: "Failures never cool this provider down or disable its keys, so it keeps its priority slot. Credential failures (401/402) still disable the key.",
+				zh: "失败不冷却、也不触发阶梯禁用，该供应商始终按优先级参与排序；401/402 这类凭证失效仍会禁用该密钥。"
+			},
 			"prov.config.forward_headers": {
 				en: "Forward client headers",
 				zh: "透传客户端头"
@@ -15590,12 +15598,13 @@
           <section class="provider-routing-card provider-config-card">
             <div class="provider-routing-head">
               <h3>${iconSvg("brain")}<span>${escapeHtml(t("prov.config.behavior_title"))}</span></h3>
-              <span class="provider-routing-head-meta"><span class="badge neutral">${escapeHtml(t("prov.config.items", { count: 4 }))}</span></span>
+              <span class="provider-routing-head-meta"><span class="badge neutral">${escapeHtml(t("prov.config.items", { count: 5 }))}</span></span>
             </div>
             <div class="provider-config-rows">
               ${providerConfigSwitchRow("prov.config.force_reasoning", "prov.config.force_reasoning_tip", providerFlagSwitch(name, "force_reasoning_content", "prov.config.force_reasoning", Boolean(provider.force_reasoning_content)))}
               ${providerConfigSwitchRow("prov.config.force_thinking", "prov.config.force_thinking_tip", providerFlagSwitch(name, "force_anthropic_thinking", "prov.config.force_thinking", Boolean(provider.force_anthropic_thinking)))}
               ${providerConfigSwitchRow("prov.config.assume_unknown", "prov.config.assume_unknown_tip", providerFlagSwitch(name, "assume_supports_unknown_models", "prov.config.assume_unknown", Boolean(provider.assume_supports_unknown_models)))}
+              ${providerConfigSwitchRow("prov.config.skip_cooldown", "prov.config.skip_cooldown_tip", providerFlagSwitch(name, "skip_cooldown", "prov.config.skip_cooldown", Boolean(provider.skip_cooldown)))}
               <div class="provider-config-row">
                 <div class="provider-config-row-text">
                   <strong>${escapeHtml(t("prov.config.forward_headers"))}</strong>
@@ -18656,7 +18665,8 @@
 						enabled: "prov.provider_enabled",
 						force_reasoning_content: "prov.config.force_reasoning",
 						force_anthropic_thinking: "prov.config.force_thinking",
-						assume_supports_unknown_models: "prov.config.assume_unknown"
+						assume_supports_unknown_models: "prov.config.assume_unknown",
+						skip_cooldown: "prov.config.skip_cooldown"
 					}[field] || field;
 					await runOptimisticConfigAction(toggle, () => apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}`, { [field]: value }), {
 						resourceKey: `provider:${provider}`,
