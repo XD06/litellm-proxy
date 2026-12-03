@@ -75,7 +75,8 @@ assert.match(source, /data-model-map-key-owners/, "mapping modal must render the
 assert.match(source, /data-model-map-key-chip/, "each serving key must render as a selectable chip");
 assert.match(source, /payload\.key_index = selectedKeyIndex/, "model test must target the selected provider key");
 assert.match(source, /modelMapKeyOwnerMaskedLookup\(/, "ownership chips must resolve masked key identities from snapshots");
-assert.match(source, /owner\.masked \|\| owner\.key_id/, "chips prefer the real masked key over the hash id");
+assert.match(source, /if \(!masked\) return;/, "a chip whose key is no longer configured must be dropped, not rendered");
+assert.doesNotMatch(source, /owner\.masked \|\| owner\.key_id/, "chips must never fall back to the raw key hash");
 // The chips helper existing is not enough: it must be interpolated into the
 // mapping modal body, or the ownership row silently disappears from the UI.
 assert.match(source, /data-model-map-test-panel[\s\S]{0,1500}\$\{modelMapKeyOwnersHtml\(keyOwnerInfo\)\}/, "the mapping modal body must interpolate the ownership row inside the test panel");
@@ -103,13 +104,14 @@ const renderKeyOwners = new Function(
 const ownersHtml = renderKeyOwners({
   owners: [
     { key_index: 0, key_id: "hash-a", masked: "ms-559**1d", status: "available" },
-    { key_index: 2, key_id: "hash-b", masked: "", status: "cooldown" },
+    { key_index: 2, key_id: "hash-b", masked: "ms-77a**2c", status: "cooldown" },
   ],
   keyCatalogCount: 3,
 });
 assert.match(ownersHtml, /data-model-map-key-owners/, "the row renders its container");
 assert.match(ownersHtml, /data-model-map-key-chip="0"[\s\S]*?ms-559\*\*1d/, "each owner renders a chip with its masked identity");
-assert.match(ownersHtml, /data-model-map-key-chip="2"[\s\S]*?hash-b/, "a chip without a masked identity falls back to the key id");
+assert.match(ownersHtml, /data-model-map-key-chip="2"[\s\S]*?ms-77a\*\*2c/, "every chip renders its own masked identity");
+assert.doesNotMatch(ownersHtml, /hash-a|hash-b/, "key hashes must never reach the chip markup");
 assert.equal((ownersHtml.match(/data-model-map-key-chip=/g) || []).length, 2, "one chip per owning key, no more");
 
 const noOwnersHtml = renderKeyOwners({ owners: [], keyCatalogCount: 0 });

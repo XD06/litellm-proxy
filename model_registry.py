@@ -1897,6 +1897,12 @@ def fetch_upstream_models(
                             "variant_map": {},
                             "error": error,
                         }
+            # Publish the key-level snapshot before the empty-catalog bail-out:
+            # every entry in next_key_caps is keyed by a *currently configured*
+            # fingerprint, so this is also what drops orphans left behind by
+            # deleted or rotated keys when every key fails at once.
+            models_cfg = config.setdefault("models", {})
+            models_cfg.setdefault("provider_key_model_capabilities", {})[provider] = next_key_caps
             if not raw_ids:
                 raise RuntimeError("; ".join(errors) or "empty upstream models")
             # Deterministic variant order per canonical: primary (canonical_map
@@ -1905,9 +1911,6 @@ def fetch_upstream_models(
                 primary = canonical_map.get(canonical) or ""
                 ordered = [raw for raw in sorted(raws, key=lambda item: (len(item), item)) if raw != primary]
                 variant_map[canonical] = ([primary] if primary else []) + ordered
-            models_cfg = config.setdefault("models", {})
-            all_key_caps = models_cfg.setdefault("provider_key_model_capabilities", {})
-            all_key_caps[provider] = next_key_caps
             raw_ids = _dedupe([str(model) for model in raw_ids if str(model or "").strip()])
             anth = _models_payload_from_ids(raw_ids)
             _store_provider_capabilities(

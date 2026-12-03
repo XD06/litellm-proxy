@@ -13,7 +13,7 @@ import copy, json, os, uuid, datetime, socket, concurrent.futures, time, re, thr
 import dataclasses
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
@@ -2395,8 +2395,13 @@ def _apply_runtime_config(new_config: dict, *, persist_state: bool = True) -> No
                 for hint, entry in entries.items()
                 if hint in current_hints and isinstance(entry, dict)
             }
+            # Always overwrite: when every key was replaced, `retained` is empty
+            # and the merged snapshot would otherwise keep the previous
+            # provider's dead fingerprints alive in the live config.
             if retained:
                 key_caps[prov] = retained
+            else:
+                key_caps.pop(prov, None)
     model_registry.clear_cache()
     new_router = UpstreamRouter(new_config)
     if old_router is not None:
@@ -3536,6 +3541,19 @@ def _model_capabilities_snapshot() -> dict:
                 status = "stale"
         except Exception:
             pass
+        # Key-level capabilities are runtime snapshots keyed by key fingerprint.
+        # They outlive the key itself: deleting or rotating a key leaves the old
+        # fingerprint behind until the next successful discovery, and the stored
+        # key_index goes stale the moment any earlier key is removed. Expose
+        # only fingerprints that still map to a configured key, and report the
+        # live index instead of the snapshot value so the console cannot offer a
+        # deleted key or test the wrong one.
+        pcfg = providers_cfg.get(provider) or {}
+        live_key_indexes: Dict[str, int] = {}
+        for index, key_entry in enumerate(pcfg.get("keys") or []):
+            fingerprint = key_fingerprint(key_entry)
+            if fingerprint:
+                live_key_indexes.setdefault(fingerprint, index)
         provider_keys = []
         for key_hint, key_entry in (
             (key_caps.get(provider) or {}).items()
@@ -3544,10 +3562,13 @@ def _model_capabilities_snapshot() -> dict:
         ):
             if not isinstance(key_entry, dict):
                 continue
+            live_index = live_key_indexes.get(str(key_hint))
+            if live_index is None:
+                continue
             provider_keys.append(
                 {
                     "key_id": str(key_hint)[:10],
-                    "key_index": int(key_entry.get("key_index") or 0),
+                    "key_index": live_index,
                     "status": str(key_entry.get("status") or "unknown"),
                     "fetched_at": int(key_entry.get("fetched_at") or 0),
                     "models": list(key_entry.get("models") or []),

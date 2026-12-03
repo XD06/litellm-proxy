@@ -8867,17 +8867,23 @@ import {
     const owners = [];
     keys.forEach((entry) => {
       if (!entry || typeof entry !== "object") return;
+      // Capability snapshots are keyed by key fingerprint and outlive the key:
+      // a deleted/rotated key leaves an orphan behind. Only chips whose key is
+      // still present in the provider's live key list may be offered, otherwise
+      // "test model" would probe a key that no longer exists (or the wrong one).
+      const keyId = String(entry.key_id || "");
+      const masked = maskedById[keyId] || "";
+      if (!masked) return;
       const models = Array.isArray(entry.models) ? entry.models.map((m) => String(m || "").trim()) : [];
       const canonicalMap = entry.canonical_map && typeof entry.canonical_map === "object" ? entry.canonical_map : {};
       const rawHit = (raw && models.includes(raw))
         || (raw && Object.values(canonicalMap).some((v) => String(v || "").trim() === raw));
       const canonicalHit = canonical && Object.keys(canonicalMap).some((k) => String(k || "").trim() === canonical);
       if (rawHit || canonicalHit) {
-        const keyId = String(entry.key_id || "");
         owners.push({
           key_index: Number(entry.key_index || 0),
           key_id: keyId,
-          masked: maskedById[keyId] || "",
+          masked,
           status: String(entry.status || ""),
         });
       }
@@ -8898,9 +8904,9 @@ import {
       ${keyOwnerInfo.owners.map((owner) => `
         <button type="button" class="model-map-key-chip" data-model-map-key-chip="${escapeHtml(owner.key_index)}"
           aria-pressed="false"
-          title="${escapeHtml(`${t("modal.key_owner_title")} · ${owner.masked || owner.key_id} · ${owner.status}`)}">
+          title="${escapeHtml(`${t("modal.key_owner_title")} · ${owner.masked} · ${owner.status}`)}">
           <span class="mono">#${escapeHtml(owner.key_index)}</span>
-          <small>${escapeHtml(owner.masked || owner.key_id)}</small>
+          <small>${escapeHtml(owner.masked)}</small>
         </button>
       `).join("")}
     </div>`;

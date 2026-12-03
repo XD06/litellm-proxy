@@ -298,7 +298,10 @@ class AdminApiTests(unittest.TestCase):
                 },
                 "provider_key_model_capabilities": {
                     "alpha": {
-                        "abcdef1234567890": {
+                        # Real fingerprint of "raw-alpha-key": the snapshot is
+                        # keyed by key fingerprint and entries whose key is no
+                        # longer configured are filtered out.
+                        "8d9ab5357bf300cf": {
                             "status": "ok",
                             "key_index": 0,
                             "models": ["alpha-model"],
@@ -346,7 +349,7 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(models_body["models_epoch_ms"], sse2json._MODEL_CAPABILITY_EPOCH_MS)
         self.assertEqual(models_body["models_version"], sse2json.model_registry.models_version())
         self.assertEqual(models_body["providers"]["alpha"]["status"], "ok")
-        self.assertEqual(models_body["providers"]["alpha"]["keys"][0]["key_id"], "abcdef1234")
+        self.assertEqual(models_body["providers"]["alpha"]["keys"][0]["key_id"], "8d9ab5357b")
         self.assertEqual(models_body["providers"]["alpha"]["keys"][0]["models"], ["alpha-model"])
         self.assertNotIn("ghost", models_body["providers"])
         self.assertNotIn("raw-alpha-key", json.dumps(body))
@@ -2365,6 +2368,137 @@ class AdminApiTests(unittest.TestCase):
             self.assertEqual(entry["formats"], ["chat_completions"])
             # Stale error from the previous run is carried through.
             self.assertEqual(entry["error"], "old error")
+
+    def test_apply_runtime_config_drops_key_capabilities_of_replaced_keys(self):
+        # Replacing every key leaves no surviving fingerprint. The previous
+        # snapshot must be dropped rather than kept just because the pruned
+        # result is empty.
+        orphan_fp = key_fingerprint("old-key")
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {},
+                "provider_key_model_capabilities": {
+                    "alpha": {
+                        orphan_fp: {
+                            "status": "ok",
+                            "key_index": 0,
+                            "fetched_at": 1,
+                            "models": ["old-model"],
+                            "canonical_map": {"old-model": "old-model"},
+                        }
+                    }
+                },
+            },
+            "providers": {
+                "alpha": {"base_url": "https://alpha.example", "keys": ["new-key"], "enabled": True}
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        with self.runtime_config(manager):
+            sse2json._apply_runtime_config(manager.config)
+            key_caps = (sse2json.CONFIG.get("models") or {}).get("provider_key_model_capabilities") or {}
+
+        self.assertNotIn("alpha", key_caps)
+
+    def test_model_capabilities_hides_key_entries_of_removed_keys(self):
+        # Key-level snapshots are keyed by fingerprint and survive key deletion
+        # until the next discovery pass. Exposing an orphan makes the console
+        # offer a key that no longer exists.
+        live_fp = key_fingerprint("live-key")
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {
+                    "alpha": {
+                        "status": "ok",
+                        "fetched_at": 100,
+                        "models": ["alpha-model"],
+                        "canonical_map": {"alpha-model": "alpha-model"},
+                        "formats": ["chat_completions"],
+                    }
+                },
+                "provider_key_model_capabilities": {
+                    "alpha": {
+                        key_fingerprint("deleted-key"): {
+                            "status": "ok",
+                            "key_index": 0,
+                            "fetched_at": 100,
+                            "models": ["alpha-model"],
+                            "canonical_map": {"alpha-model": "alpha-model"},
+                        },
+                        live_fp: {
+                            "status": "ok",
+                            "key_index": 0,
+                            "fetched_at": 100,
+                            "models": ["alpha-model"],
+                            "canonical_map": {"alpha-model": "alpha-model"},
+                        },
+                    }
+                },
+            },
+            "providers": {
+                "alpha": {"base_url": "https://alpha.example", "keys": ["live-key"], "enabled": True}
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        with self.runtime_config(manager):
+            snapshot = sse2json._model_capabilities_snapshot()
+
+        keys = snapshot["providers"]["alpha"]["keys"]
+        self.assertEqual([entry["key_id"] for entry in keys], [live_fp[:10]])
+
+    def test_model_capabilities_reports_live_key_index(self):
+        # The stored key_index goes stale the moment an earlier key is removed:
+        # b/c were recorded at 1/2 and are live at 0/1 after deleting a.
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {
+                    "alpha": {
+                        "status": "ok",
+                        "fetched_at": 100,
+                        "models": ["b-model", "c-model"],
+                        "canonical_map": {"b-model": "b-model", "c-model": "c-model"},
+                        "formats": ["chat_completions"],
+                    }
+                },
+                "provider_key_model_capabilities": {
+                    "alpha": {
+                        key_fingerprint("b-key"): {
+                            "status": "ok",
+                            "key_index": 1,
+                            "fetched_at": 100,
+                            "models": ["b-model"],
+                            "canonical_map": {"b-model": "b-model"},
+                        },
+                        key_fingerprint("c-key"): {
+                            "status": "ok",
+                            "key_index": 2,
+                            "fetched_at": 100,
+                            "models": ["c-model"],
+                            "canonical_map": {"c-model": "c-model"},
+                        },
+                    }
+                },
+            },
+            "providers": {
+                "alpha": {"base_url": "https://alpha.example", "keys": ["b-key", "c-key"], "enabled": True}
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        with self.runtime_config(manager):
+            snapshot = sse2json._model_capabilities_snapshot()
+
+        indexes = {
+            entry["key_id"]: entry["key_index"]
+            for entry in snapshot["providers"]["alpha"]["keys"]
+        }
+        self.assertEqual(indexes[key_fingerprint("b-key")[:10]], 0)
+        self.assertEqual(indexes[key_fingerprint("c-key")[:10]], 1)
 
     def test_delete_provider_requires_confirmation(self):
         cfg = {

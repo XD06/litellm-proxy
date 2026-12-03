@@ -799,6 +799,41 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertIn("beta-model", model_ids)
         self.assertNotIn("alpha-key", cfg["models"]["provider_model_capabilities"]["alpha"]["error"])
 
+    def test_failed_refresh_prunes_key_capabilities_of_removed_keys(self):
+        # Key-level snapshots are keyed by fingerprint. A refresh that fails for
+        # every key must still publish the pruned snapshot, otherwise entries
+        # for deleted or rotated keys survive forever and the console keeps
+        # offering a key that no longer exists.
+        cfg = registry_config("union")
+        live_fp = key_fingerprint("alpha-key")
+        orphan_fp = key_fingerprint("rotated-away-key")
+        cfg["models"]["provider_key_model_capabilities"] = {
+            "alpha": {
+                orphan_fp: {
+                    "status": "ok",
+                    "key_index": 0,
+                    "fetched_at": 1,
+                    "models": ["alpha/raw"],
+                    "canonical_map": {"alpha-model": "alpha/raw"},
+                },
+                live_fp: {
+                    "status": "ok",
+                    "key_index": 0,
+                    "fetched_at": 1,
+                    "models": ["alpha/raw"],
+                    "canonical_map": {"alpha-model": "alpha/raw"},
+                },
+            }
+        }
+        client = FakeUpstreamClient({"https://alpha.example": RuntimeError("401 invalid key")})
+
+        model_registry.fetch_upstream_models(cfg, FakeRouter(), client, only_provider="alpha")
+
+        key_caps = cfg["models"]["provider_key_model_capabilities"]["alpha"]
+        self.assertNotIn(orphan_fp, key_caps)
+        self.assertIn(live_fp, key_caps)
+        self.assertEqual(key_caps[live_fp]["status"], "stale")
+
     def test_models_from_capabilities_includes_configured_models(self):
         cfg = registry_config("union")
         cfg["providers"]["alpha"]["static_models"] = ["manual-alpha"]
