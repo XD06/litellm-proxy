@@ -17,7 +17,18 @@ from urllib.parse import urlparse
 from proxy_utils import normalize_key_entries, normalize_proxy_config
 
 
-SUPPORTED_FORMATS = ("chat_completions", "responses", "anthropic_messages", "google_generate")
+SUPPORTED_FORMATS = (
+    "chat_completions",
+    "responses",
+    "anthropic_messages",
+    "google_generate",
+    # Non-generative OpenAI-compatible endpoints. They carry no conversation
+    # format to convert, but still need a per-provider path: Azure
+    # (openai/deployments/{d}/embeddings), Cohere (/v2/embed, /v2/rerank) and
+    # self-hosted gateways do not all live at /v1/embeddings or /v1/rerank.
+    "embeddings",
+    "rerank",
+)
 DEFAULT_FORMAT_PATHS = {
     "chat_completions": "/v1/chat/completions",
     "responses": "/v1/responses",
@@ -25,6 +36,17 @@ DEFAULT_FORMAT_PATHS = {
     # Google REST carries the model in the path and switches streaming by the
     # endpoint action (:streamGenerateContent?alt=sse is derived at runtime).
     "google_generate": "/v1beta/models/{model}:generateContent",
+    "embeddings": "/v1/embeddings",
+    "rerank": "/v1/rerank",
+}
+# Only generative formats expose an output-token knob. Keeping the map here
+# (instead of a literal in config_manager) makes a new format fail loudly with
+# "does not accept parameters" rather than a KeyError.
+FORMAT_OUTPUT_TOKEN_FIELDS = {
+    "chat_completions": {"auto", "max_tokens", "max_completion_tokens"},
+    "responses": {"auto", "max_output_tokens"},
+    "anthropic_messages": {"auto", "max_tokens"},
+    "google_generate": {"auto"},
 }
 LEGACY_FORMAT_PATH_KEYS = {
     "chat_completions": "chat_completions_path",
@@ -187,13 +209,12 @@ def _normalize_formats(
                 }
                 parameters = entry.get("parameters")
                 if isinstance(parameters, dict):
+                    allowed_fields = FORMAT_OUTPUT_TOKEN_FIELDS.get(fmt)
+                    if allowed_fields is None:
+                        raise ValueError(f"{fmt} does not accept parameters")
                     output_token_field = str(parameters.get("output_token_field") or "auto").strip()
-                    allowed_fields = {"auto", "max_tokens", "max_completion_tokens", "max_output_tokens"}
                     if output_token_field not in allowed_fields:
                         raise ValueError(f"invalid output_token_field for {provider_name}.{fmt}: {output_token_field}")
-                    native_fields = {"chat_completions": {"auto", "max_tokens", "max_completion_tokens"}, "responses": {"auto", "max_output_tokens"}, "anthropic_messages": {"auto", "max_tokens"}, "google_generate": {"auto"}}
-                    if output_token_field not in native_fields[fmt]:
-                        raise ValueError(f"output_token_field {output_token_field} is invalid for {fmt}")
                     normalized_entry["parameters"] = {"output_token_field": output_token_field}
                 formats[fmt] = normalized_entry
             elif isinstance(entry, bool):

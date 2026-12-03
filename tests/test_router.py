@@ -1189,6 +1189,60 @@ class RouterTests(unittest.TestCase):
 
         self.assertEqual([a.provider for a in attempts], ["gamma"])
 
+    def test_aux_endpoints_use_declared_provider_format_paths(self):
+        cfg = base_config()
+        cfg["providers"]["alpha"]["formats"] = {
+            "chat_completions": {"enabled": True, "path": "/v1/chat/completions"},
+            "embeddings": {"enabled": True, "path": "/v2/embed"},
+            "rerank": {"enabled": True, "path": "/v2/rerank"},
+        }
+        router = UpstreamRouter(cfg)
+
+        embeddings = list(
+            router.iter_attempts(
+                "any-model",
+                False,
+                "req-aux-embed",
+                client_format="embeddings",
+                allowed_upstream_formats=["embeddings", "chat_completions"],
+            )
+        )
+        self.assertEqual(embeddings[0].provider, "alpha")
+        self.assertEqual(embeddings[0].upstream_format, "embeddings")
+        self.assertEqual(embeddings[0].url, "https://alpha.example/v2/embed")
+
+        rerank = list(
+            router.iter_attempts(
+                "any-model",
+                False,
+                "req-aux-rerank",
+                client_format="rerank",
+                allowed_upstream_formats=["rerank", "chat_completions"],
+            )
+        )
+        self.assertEqual(rerank[0].upstream_format, "rerank")
+        self.assertEqual(rerank[0].url, "https://alpha.example/v2/rerank")
+
+    def test_aux_endpoints_fall_back_to_chat_only_providers(self):
+        cfg = base_config()
+        # No provider declares embeddings; chat-only providers must still serve
+        # the auxiliary endpoint at its conventional path.
+        router = UpstreamRouter(cfg)
+
+        attempts = list(
+            router.iter_attempts(
+                "any-model",
+                False,
+                "req-aux-fallback",
+                client_format="embeddings",
+                allowed_upstream_formats=["embeddings", "chat_completions"],
+            )
+        )
+
+        self.assertTrue(attempts)
+        self.assertEqual(attempts[0].upstream_format, "chat_completions")
+        self.assertTrue(attempts[0].url.endswith("/v1/chat/completions"))
+
     def test_explicit_model_route_appends_discovered_supporting_providers(self):
         cfg = base_config()
         cfg["providers"]["gamma"] = {

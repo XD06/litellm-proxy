@@ -77,6 +77,9 @@ def classify_post(clean_path: str) -> Route:
     if namespace == "legacy" and path == "/v1/embeddings":
         return Route("chat_completions", "embeddings", clean_path, "/v1/embeddings")
 
+    if namespace == "legacy" and path == "/v1/rerank":
+        return Route("chat_completions", "rerank", clean_path, "/v1/rerank")
+
     if namespace == "legacy" and path == "/v1/images/generations":
         return Route("chat_completions", "images_generations", clean_path, "/v1/images/generations")
 

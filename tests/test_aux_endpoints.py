@@ -8,8 +8,9 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import sse2json
+from config_loader import _normalize_config
 from request_routes import classify_post
-from router import Attempt
+from router import Attempt, UpstreamRouter
 
 
 class AuxRouteClassification(unittest.TestCase):
@@ -23,6 +24,12 @@ class AuxRouteClassification(unittest.TestCase):
         route = classify_post("/v1/images/generations")
         self.assertEqual(route.family, "chat_completions")
         self.assertEqual(route.endpoint, "images_generations")
+        self.assertTrue(route.implemented)
+
+    def test_rerank_route(self):
+        route = classify_post("/v1/rerank")
+        self.assertEqual(route.family, "chat_completions")
+        self.assertEqual(route.endpoint, "rerank")
         self.assertTrue(route.implemented)
 
     def test_images_edits_not_implemented_yet(self):
@@ -64,7 +71,7 @@ class FakeClient:
         return result
 
 
-def _attempt(provider="mock", attempt_no=1, url="https://mock.test/v1/chat/completions"):
+def _attempt(provider="mock", attempt_no=1, url="https://mock.test/v1/chat/completions", upstream_format="chat_completions"):
     return Attempt(
         request_id="req-test",
         attempt_no=attempt_no,
@@ -74,7 +81,7 @@ def _attempt(provider="mock", attempt_no=1, url="https://mock.test/v1/chat/compl
         url=url,
         headers={"Authorization": "Bearer secret"},
         provider_model="provider-model",
-        upstream_format="chat_completions",
+        upstream_format=upstream_format,
     )
 
 
@@ -128,6 +135,88 @@ class AuxEndpointHandlerTests(unittest.TestCase):
         # Model must be swapped to the provider model.
         self.assertEqual(sent["payload"]["model"], "provider-model")
         self.assertEqual(fake_router.successes[0].provider, "mock")
+
+    def test_rerank_passthrough(self):
+        fake_router = FakeRouter([
+            _attempt(url="https://mock.test/v1/rerank", upstream_format="rerank"),
+        ])
+        fake_client = FakeClient([
+            {"results": [{"index": 0, "relevance_score": 0.93}], "usage": {"total_tokens": 7}},
+        ])
+        with patch.object(sse2json, "ROUTER", fake_router), patch.object(
+            sse2json, "UPSTREAM_CLIENT", fake_client
+        ), patch.object(sse2json, "CONFIG", self._config()):
+            status, provider, body = self.run_post(
+                "/v1/rerank",
+                {"model": "client-model", "query": "q", "documents": ["a", "b"], "top_n": 1},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(provider, "mock")
+        self.assertEqual(body["results"][0]["relevance_score"], 0.93)
+        sent = fake_client.calls[0]
+        # The declared rerank format already carries the provider path.
+        self.assertEqual(sent["url"], "https://mock.test/v1/rerank")
+        self.assertEqual(sent["payload"]["model"], "provider-model")
+        self.assertEqual(sent["payload"]["documents"], ["a", "b"])
+        # Routing must treat rerank as its own native format, chat as fallback.
+        self.assertEqual(fake_router.last_kwargs["client_format"], "rerank")
+        self.assertEqual(
+            fake_router.last_kwargs["allowed_upstream_formats"], ["rerank", "chat_completions"],
+        )
+
+    def test_rerank_real_router_resolves_declared_path(self):
+        """Routing + handler agree: a declared rerank path survives end to end."""
+        cfg = _normalize_config({
+            "providers": {
+                "mock": {
+                    "base_url": "https://mock.test",
+                    "keys": ["sk-1"],
+                    "formats": {"rerank": {"enabled": True, "path": "/v2/rerank"}},
+                }
+            },
+            "routing": {"default_provider_pool": ["mock"], "max_attempts": 3},
+        })
+        fake_client = FakeClient([{"results": [{"index": 0, "relevance_score": 0.5}]}])
+        with patch.object(sse2json, "ROUTER", UpstreamRouter(cfg)), patch.object(
+            sse2json, "UPSTREAM_CLIENT", fake_client
+        ), patch.object(sse2json, "CONFIG", cfg):
+            status, provider, body = self.run_post(
+                "/v1/rerank", {"model": "m", "query": "q", "documents": ["a", "b"]},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(provider, "mock")
+        self.assertEqual(body["results"][0]["relevance_score"], 0.5)
+        self.assertEqual(fake_client.calls[0]["url"], "https://mock.test/v2/rerank")
+
+    def test_embeddings_uses_declared_provider_format_path(self):
+        fake_router = FakeRouter([
+            _attempt(url="https://mock.test/v2/embed", upstream_format="embeddings"),
+        ])
+        fake_client = FakeClient([
+            {"object": "list", "data": [{"embedding": [0.3], "index": 0}]},
+        ])
+        with patch.object(sse2json, "ROUTER", fake_router), patch.object(
+            sse2json, "UPSTREAM_CLIENT", fake_client
+        ), patch.object(sse2json, "CONFIG", self._config()):
+            status, _, _ = self.run_post(
+                "/v1/embeddings", {"model": "client-model", "input": "hi"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(fake_client.calls[0]["url"], "https://mock.test/v2/embed")
+
+    def test_embeddings_chat_only_provider_keeps_default_path(self):
+        fake_router = FakeRouter([_attempt()])
+        fake_client = FakeClient([
+            {"object": "list", "data": [{"embedding": [0.4], "index": 0}]},
+        ])
+        with patch.object(sse2json, "ROUTER", fake_router), patch.object(
+            sse2json, "UPSTREAM_CLIENT", fake_client
+        ), patch.object(sse2json, "CONFIG", self._config()):
+            status, _, _ = self.run_post(
+                "/v1/embeddings", {"model": "client-model", "input": "hi"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(fake_client.calls[0]["url"], "https://mock.test/v1/embeddings")
 
     def test_images_generations_passthrough(self):
         fake_router = FakeRouter([_attempt()])

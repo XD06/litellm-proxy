@@ -1905,6 +1905,8 @@ class UpstreamRouter:
                 "responses": "/v1/responses",
                 "anthropic_messages": "/v1/messages",
                 GOOGLE_NATIVE_FORMAT: "/v1beta/models/{model}:generateContent",
+                "embeddings": "/v1/embeddings",
+                "rerank": "/v1/rerank",
             }
             path = defaults.get(upstream_format, "/v1/chat/completions")
         if not str(path).startswith("/"):

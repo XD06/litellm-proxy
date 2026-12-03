@@ -349,5 +349,43 @@ class ConfigLoaderTests(unittest.TestCase):
             _normalize_config({"providers": {"p": {"base_url": "https://example.test", "keys": ["k"], "formats": {"responses": {"enabled": True, "parameters": {"output_token_field": "max_tokens"}}}}}})
 
 
+    def test_aux_formats_are_declared_with_provider_paths(self):
+        cfg = _normalize_config({
+            "providers": {
+                "cohere": {
+                    "base_url": "https://api.cohere.com",
+                    "keys": ["k"],
+                    "formats": {
+                        "embeddings": {"enabled": True, "path": "v2/embed"},
+                        "rerank": {"enabled": True, "path": "/v2/rerank"},
+                    },
+                }
+            }
+        })
+        provider = cfg["providers"]["cohere"]
+
+        self.assertEqual(provider["formats"]["embeddings"], {"enabled": True, "path": "/v2/embed"})
+        self.assertEqual(provider["formats"]["rerank"], {"enabled": True, "path": "/v2/rerank"})
+        # Declaring only auxiliary endpoints must not switch chat on.
+        self.assertFalse(provider["formats"]["chat_completions"]["enabled"])
+
+    def test_aux_formats_default_to_disabled_when_undeclared(self):
+        cfg = _normalize_config({
+            "providers": {"p": {"base_url": "https://example.test", "keys": ["k"]}}
+        })
+        provider = cfg["providers"]["p"]
+
+        self.assertTrue(provider["formats"]["chat_completions"]["enabled"])
+        self.assertFalse(provider["formats"]["embeddings"]["enabled"])
+        self.assertFalse(provider["formats"]["rerank"]["enabled"])
+        self.assertEqual(provider["formats"]["embeddings"]["path"], "/v1/embeddings")
+        self.assertEqual(provider["formats"]["rerank"]["path"], "/v1/rerank")
+
+    def test_aux_formats_reject_output_token_parameters(self):
+        for fmt in ("embeddings", "rerank"):
+            with self.assertRaises(ValueError):
+                _normalize_config({"providers": {"p": {"base_url": "https://example.test", "keys": ["k"], "formats": {fmt: {"enabled": True, "parameters": {"output_token_field": "max_tokens"}}}}}})
+
+
 if __name__ == "__main__":
     unittest.main()

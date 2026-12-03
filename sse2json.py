@@ -6370,8 +6370,8 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             False,
             request_id,
             client_headers=self.headers,
-            client_format=CHAT,
-            allowed_upstream_formats=[CHAT],
+            client_format=client_format,
+            allowed_upstream_formats=[client_format, CHAT],
             allowed_providers=_client_key_allowed_providers(original_model),
             routing_trace=routing_trace,
         ):
@@ -6380,11 +6380,17 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             key_masked = ROUTER.masked_key(attempt.key)
             attempt_started = time.time()
             base_url = str(((CONFIG.get("providers") or {}).get(attempt.provider) or {}).get("base_url") or "")
-            aux_attempt = (
-                dataclasses.replace(attempt, url=join_base_url(base_url, upstream_path))
-                if base_url
-                else attempt
-            )
+            if attempt.upstream_format == client_format:
+                # The provider declares this auxiliary endpoint, so the router
+                # already resolved formats.<fmt>.path for it (Azure, Cohere and
+                # self-hosted gateways do not share /v1/embeddings or /v1/rerank).
+                aux_attempt = attempt
+            elif base_url:
+                # Chat-only provider serving an auxiliary endpoint: keep the
+                # historical "base_url + conventional path" behaviour.
+                aux_attempt = dataclasses.replace(attempt, url=join_base_url(base_url, upstream_path))
+            else:
+                aux_attempt = attempt
             payload = dict(req)
             payload["model"] = attempt.provider_model
             payload.pop("stream", None)
@@ -6555,6 +6561,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         is_chat_completions = route.endpoint == "chat_completions" and route.family == "chat_completions" and route.implemented
         aux_endpoints = {
             "embeddings": ("embeddings", "/v1/embeddings", "embeddings"),
+            "rerank": ("rerank", "/v1/rerank", "rerank"),
             "images_generations": ("images_generations", "/v1/images/generations", "images"),
         }
         aux_spec = aux_endpoints.get(route.endpoint) if route.implemented else None

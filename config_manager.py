@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
-from config_loader import SUPPORTED_FORMATS, _deep_merge, _normalize_config
+from config_loader import SUPPORTED_FORMATS, FORMAT_OUTPUT_TOKEN_FIELDS, _deep_merge, _normalize_config
 from proxy_utils import key_value, normalize_key_entries, normalize_key_entry, normalize_proxy_config, proxy_display
 from router import PROVIDER_SELECT_MODES, FORMAT_PREFERENCE_MODES, _hash_key_short, _mask_key
 from scheduler_policy import MAX_CONFIGURED_COOLDOWN_S, MAX_PROVIDER_COOLDOWN_S, VALID_COOLDOWN_SCOPES
@@ -383,8 +383,10 @@ class RuntimeConfigManager:
             if not isinstance(parameters, dict):
                 raise ConfigValidationError("format parameters must be an object")
             field = str(parameters.get("output_token_field") or "auto").strip()
-            allowed = {"chat_completions": {"auto", "max_tokens", "max_completion_tokens"}, "responses": {"auto", "max_output_tokens"}, "anthropic_messages": {"auto", "max_tokens"}, "google_generate": {"auto"}}
-            if field not in allowed[fmt]:
+            allowed = FORMAT_OUTPUT_TOKEN_FIELDS.get(fmt)
+            if allowed is None:
+                raise ConfigValidationError(f"{fmt} does not accept parameters")
+            if field not in allowed:
                 raise ConfigValidationError(f"invalid output_token_field for {fmt}: {field}")
             clean["parameters"] = {"output_token_field": field}
         if not clean:
