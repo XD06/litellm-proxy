@@ -179,4 +179,31 @@ assert.match(
   'request filter invalidation must refresh the request view immediately',
 );
 
+const applySource = source.slice(
+  source.indexOf('function applyRuntimeViewData('),
+  source.indexOf('async function refreshRuntimeData('),
+);
+const clocks = { overview: 0, requests: 0 };
+const state = { data: {} };
+let now = 15000;
+const poll = new Function('state', '_lastRuntimeViewRefreshAt', 'Date', 'runtimeSignature', `
+  let _lastRuntimeViewSignature = "";
+  let _lastMetricsFullAt = 0;
+  ${applySource}
+  return { applyRuntimeViewData, fullAt: () => _lastMetricsFullAt };
+`)(state, clocks, { now: () => now }, JSON.stringify);
+const page = { requests: { items: [], total: 0 } };
+assert.equal(poll.applyRuntimeViewData(page, 'requests'), true);
+now += 15000;
+assert.equal(poll.applyRuntimeViewData(page, 'requests'), false);
+assert.equal(clocks.requests, now);
+assert.equal(state.data.runtimeVersion, 1);
+poll.applyRuntimeViewData({ metricsFull: {} }, 'overview');
+now += 30000;
+assert.equal(poll.applyRuntimeViewData({ metricsFull: {} }, 'overview'), false);
+assert.equal(poll.fullAt(), now);
+assert.equal(clocks.overview, 0, 'a successful recent ring cannot delay a failed chart retry');
+poll.applyRuntimeViewData({ timeseries: {} }, 'overview');
+assert.equal(clocks.overview, now);
+
 console.log('refresh scheduler tests passed');

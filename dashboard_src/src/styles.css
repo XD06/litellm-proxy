@@ -32220,3 +32220,65 @@ body.is-auth-checking {
 .model-overview-card.tone-success .model-overview-head .icon-svg { color: #10b981; }
 .model-overview-card.tone-compat .model-overview-head .icon-svg { color: #8b5cf6; }
 .model-overview-card.tone-cache .model-overview-head .icon-svg { color: #0d9488; }
+
+/* Overview actions */
+#overviewView #overviewVisuals button.visual-card {
+  position: relative;
+  text-align: start;
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+#overviewVisuals .metric-jump {
+  position: absolute;
+  bottom: 15px;
+  right: 14px;
+  color: #64748b;
+  line-height: 1;
+}
+#overviewVisuals .metric-jump svg { width: 16px; height: 16px; }
+#overviewView #overviewVisuals .metric-sub { padding-right: 18px; }
+#overviewView #overviewVisuals button.visual-card:is(:hover, :focus-visible) {
+  border-color: #64748b;
+  box-shadow: 0 3px 12px #0f172a14;
+}
+#overviewView #overviewVisuals button.visual-card:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+#onboardingBanner .onboarding-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+}
+#onboardingBanner svg { width: 18px; height: 18px; flex-shrink: 0; }
+#onboardingBanner .onboarding-banner-actions > svg { color: #64748b; }
+#onboardingBanner .button { display: inline-flex; align-items: center; justify-content: center; min-height: 42px; gap: 7px; }
+@media (max-width: 760px) {
+  #overviewView #overviewVisuals .visual-card .metric-val {
+    display: flex;
+    align-items: baseline;
+    gap: 3px;
+    font-size: 25px;
+    line-height: 1.15;
+  }
+  #overviewView #overviewVisuals .visual-card .metric-val-main { font-size: inherit; }
+  #overviewView #overviewVisuals .visual-card :is(.metric-val-unit,.metric-val-secondary) { font-size: 15px; }
+  #overviewView #overviewVisuals .visual-card .metric-sub { flex-wrap: wrap; font-size: 10px; }
+  #overviewVisuals .metric-jump { bottom: 9px; right: 9px; }
+  #onboardingBanner .onboarding-banner { padding: 10px; }
+  #onboardingBanner .onboarding-banner-actions { gap: 3px; flex-wrap: nowrap; }
+  #onboardingBanner .onboarding-banner-actions .button {
+    padding: 5px 2px;
+    flex: 1;
+    flex-direction: column;
+    font-size: 11px;
+    gap: 4px;
+    white-space: normal;
+  }
+  #overviewView #trafficChart .traffic-workspace-header { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #overviewView #trafficChart .traffic-workspace-metrics { grid-column: 1; grid-row: 3; }
+  #overviewView #trafficChart .traffic-workspace-actions { grid-column: 1; grid-row: 2; width: 100%; justify-content: start; }
+  #overviewView #trafficChart .traffic-trend-legend { flex-wrap: wrap; justify-content: start; }
+}

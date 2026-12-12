@@ -76,4 +76,39 @@ assert.match(
   "a confirmed config response must publish a ready state",
 );
 
+// Run the production helpers against a changing snapshot and a stable table.
+const state = { data: { version: 1, config: { models: { routes: {
+  z: { providers: ["alpha:2", { name: "alpha" }] },
+  a: { providers: ["alpha", "beta"] },
+} } } } };
+const modelsFor = new Function("state", [
+  bodyBetween("function routeProviderItems(", "function parseRouteProvidersInput("),
+  bodyBetween("let routeIndex;", "function providerActivity("),
+  "return providerRouteModels;",
+].join("\n"))(state);
+assert.deepEqual(modelsFor("alpha"), ["a", "z"]);
+assert.deepEqual(modelsFor("beta"), ["a"]);
+state.data.config.models.routes = { b: { providers: ["alpha"] } };
+assert.deepEqual(modelsFor("alpha"), ["b"]);
+state.data.config.models.routes.c = { providers: ["beta"] };
+state.data.version++;
+assert.deepEqual(modelsFor("beta"), ["c"]);
+
+const opened = [];
+const bindRows = new Function("openRequestDetail",
+  bodyBetween("function bindRequestRowInteractions(", "function updateRequestSelectionUi(")
+  + "return bindRequestRowInteractions;"
+)((id) => opened.push(id));
+const clicks = [];
+const table = { dataset: {}, addEventListener(type, listener) {
+  if (type === "click") clicks.push(listener);
+} };
+bindRows(table);
+bindRows(table);
+const click = (matches) => clicks.forEach((fn) => fn({ target: { closest: (selector) => matches[selector] } }));
+click({ "[data-request-open]": { dataset: { requestOpen: "first" } } });
+click({ "[data-request-row]": { dataset: { requestRow: "second" } } });
+click({ "input, button, a": {}, "[data-request-row]": { dataset: { requestRow: "ignored" } } });
+assert.deepEqual(opened, ["first", "second"]);
+
 console.log("refresh-render-stability tests passed");

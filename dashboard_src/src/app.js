@@ -496,7 +496,7 @@ import {
     // views from retaining their last render string.
     if (_renderedHtmlByTarget.get(target) === nextHtml) return;
     const __t0 = performance.now();
-    if (!target.innerHTML.trim()) {
+    if (!target.firstChild) {
       target.innerHTML = nextHtml;
       _renderedHtmlByTarget.set(target, nextHtml);
       scheduleTooltipReconcile();
@@ -508,6 +508,10 @@ import {
     const __t1 = performance.now();
     morphdom(target, wrapper, {
       childrenOnly: true,
+      onBeforeElUpdated(from, to) {
+        // Most SVG marks and hit targets survive a one-bucket update.
+        return target.id !== "trafficChart" || !from.isEqualNode(to);
+      },
       // Keep rows/cards and their descendants alive across polling. The
       // default morphdom key is only `id`, which means a reordered provider or
       // request list can discard focused controls, tooltip anchors, and image
@@ -574,9 +578,21 @@ import {
       .replace(/'/g, "&#39;");
   }
 
+  const numberFormats = new Map();
+  function formatDecimal(value, min, max) {
+    const locale = getLang() === "zh" ? "zh-CN" : "en-US";
+    const key = `${locale}:${min}:${max}`;
+    if (!numberFormats.has(key)) {
+      numberFormats.set(key, new Intl.NumberFormat(locale, {
+        minimumFractionDigits: min, maximumFractionDigits: max,
+      }));
+    }
+    return numberFormats.get(key).format(value);
+  }
+
   function fmtInt(value) {
     const n = Number(value || 0);
-    return Number.isFinite(n) ? n.toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US") : "0";
+    return Number.isFinite(n) ? formatDecimal(n, 0, 3) : "0";
   }
 
   function fmtTokenCount(value) {
@@ -586,10 +602,7 @@ import {
     const compact = (divisor, suffix) => {
       const scaled = n / divisor;
       const maxDigits = Math.abs(scaled) < 10 ? 1 : 0;
-      return `${scaled.toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US", {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: maxDigits,
-      })}${suffix}`;
+      return `${formatDecimal(scaled, 0, maxDigits)}${suffix}`;
     };
     if (abs >= 1_000_000_000_000) return compact(1_000_000_000_000, "T");
     if (abs >= 1_000_000_000) return compact(1_000_000_000, "B");
@@ -605,7 +618,7 @@ import {
 
   function fmtMs(value) {
     const n = Math.max(0, Number(value || 0));
-    return `${Math.round(n).toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US")}ms`;
+    return `${formatDecimal(Math.round(n), 0, 3)}ms`;
   }
 
   function fmtCompactMs(value) {
@@ -638,7 +651,7 @@ import {
     if (!Number.isFinite(n) || n <= 0) return "$0";
     if (n < 0.000001) return "<$0.000001";
     if (n < 0.0001) return `$${n.toFixed(6)}`;
-    return `$${n.toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+    return `$${formatDecimal(n, 2, 6)}`;
   }
 
   function fmtCost3(value) {
@@ -648,7 +661,7 @@ import {
     const n = Number(value || 0);
     if (!Number.isFinite(n) || n <= 0) return "$0";
     if (n < 0.0001) return fmtCost(n);
-    return `$${n.toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}`;
+    return `$${formatDecimal(n, 2, 3)}`;
   }
 
   function fmtPricing(value) {
@@ -790,14 +803,22 @@ import {
     return new Date(n * 1000).toLocaleString();
   }
 
+  const requestDateFormats = new Map();
   function fmtRequestDateParts(ts) {
     const n = Number(ts || 0);
     if (!n) return { date: "-", time: "-", iso: "" };
     const value = new Date(n * 1000);
     const locale = getLang() === "zh" ? "zh-CN" : "en-US";
+    if (!requestDateFormats.has(locale)) {
+      requestDateFormats.set(locale, {
+        date: new Intl.DateTimeFormat(locale, { month: "2-digit", day: "2-digit" }),
+        time: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
+      });
+    }
+    const formats = requestDateFormats.get(locale);
     return {
-      date: value.toLocaleDateString(locale, { month: "2-digit", day: "2-digit" }),
-      time: value.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
+      date: formats.date.format(value),
+      time: formats.time.format(value),
       iso: value.toISOString(),
     };
   }
@@ -1803,16 +1824,18 @@ import {
   }
 
   function applyRuntimeViewData(result, view) {
+    // An unchanged response is still fresh. A partial response only
+    // advances the clock for the resource that actually succeeded.
+    const now = Date.now();
+    if (result.metricsFull !== undefined) _lastMetricsFullAt = now;
+    if (result.timeseries !== undefined) _lastRuntimeViewRefreshAt.overview = now;
+    if (result.requests !== undefined) _lastRuntimeViewRefreshAt.requests = now;
     const signature = runtimeSignature({ view, ...result });
     if (signature && signature === _lastRuntimeViewSignature) return false;
     _lastRuntimeViewSignature = signature;
-    if (result.metricsFull !== undefined) {
-      state.data.metricsFull = result.metricsFull;
-      _lastMetricsFullAt = Date.now();
-    }
+    if (result.metricsFull !== undefined) state.data.metricsFull = result.metricsFull;
     if (result.timeseries !== undefined) state.data.timeseries = result.timeseries;
     if (result.requests !== undefined) state.data.requests = result.requests;
-    if (view && Object.keys(result).length) _lastRuntimeViewRefreshAt[view] = Date.now();
     state.data.runtimeVersion = Number(state.data.runtimeVersion || 0) + 1;
     return true;
   }
@@ -2346,11 +2369,18 @@ import {
     window.__perfMark && window.__perfMark("renderAll.total", performance.now() - __t0);
   }
 
+  const boundViewButtons = new WeakSet();
   function bindViewTargetButtons() {
     qsa("[data-view-target]").forEach((button) => {
-      if (button.dataset.boundViewTarget) return;
-      button.dataset.boundViewTarget = "1";
-      button.addEventListener("click", () => setView(button.dataset.viewTarget || "overview"));
+      if (boundViewButtons.has(button)) return;
+      boundViewButtons.add(button);
+      button.addEventListener("click", () => {
+        setView(button.dataset.viewTarget || "overview");
+        if (button.hasAttribute("data-open-usage")) {
+          switchStatisticsView("usage");
+          if (state.configTab !== "models") switchConfigTab("models");
+        }
+      });
     });
   }
 
@@ -4256,14 +4286,17 @@ import {
   function overviewMetricCard(label, value, hint, tone, icon, valueTitle = "", hintTitle = "", valueKind = "plain", hintKind = "plain") {
     const safeTone = ["compat", "success", "warning", "danger", "info"].includes(tone) ? tone : "info";
     return `
-      <article class="visual-card accent-${escapeHtml(safeTone)}">
-        <div class="metric-header">
+      <button type="button" class="visual-card accent-${escapeHtml(safeTone)}"
+        ${valueKind === "token" ? "data-open-usage" : ""}
+        data-view-target="${valueKind === "ratio" ? "providers" : valueKind === "token" ? "config" : "requests"}">
+        <span class="metric-jump">${iconSvg("arrow-up-right")}</span>
+        <span class="metric-header">
           <span class="metric-label">${escapeHtml(label)}</span>
           <span class="metric-icon tone-${escapeHtml(safeTone)}">${iconSvg(icon || "activity")}</span>
-        </div>
+        </span>
         <strong class="metric-val metric-val-${escapeHtml(valueKind)}"${valueTitle ? ` title="${escapeHtml(valueTitle)}"` : ""}>${overviewMetricValue(value, valueKind)}</strong>
         <small class="metric-sub metric-sub-${escapeHtml(hintKind)}"${hintTitle ? ` title="${escapeHtml(hintTitle)}"` : ""}>${overviewMetricHint(hint, safeTone, hintKind)}</small>
-      </article>
+      </button>
     `;
   }
 
@@ -4320,20 +4353,21 @@ import {
     `;
   }
 
+  let lastTrafficInputs;
   function renderTrafficChart() {
     const series = state.data.timeseries || {};
     const buckets = Array.isArray(series.buckets) ? series.buckets : [];
     const recent = Array.isArray(state.data.metricsFull?.recent_requests) ? state.data.metricsFull.recent_requests : [];
     const target = el("trafficChart");
     if (!target) return;
+    // Polls replace snapshots. Only reuse a chart with a fixed, populated
+    // window; fallback charts also depend on live counters and wall time.
+    const inputs = [target, series, state.timeRange, state.trafficChartMode, getLang()];
+    if (lastTrafficInputs && inputs.every((value, i) => value === lastTrafficInputs[i])) return;
+    lastTrafficInputs = null;
     const chartWindow = el("chartWindow");
     const bucketS = Number(series.bucket_s || 60);
     const sourceLabel = series.source === "sqlite" ? "sqlite history" : "memory";
-
-    const recentSorted = recent
-      .filter((request) => Number(request.finished_at || 0) > 0)
-      .slice()
-      .sort((a, b) => Number(a.finished_at || 0) - Number(b.finished_at || 0));
 
     let chartBuckets = buckets.map((bucket) => {
       const start = Number(bucket.start || 0);
@@ -4357,6 +4391,10 @@ import {
       };
     });
 
+    const hasUsage = chartBuckets.some((bucket) => bucket.total_tokens > 0);
+    const recentSorted = hasUsage ? [] : recent
+      .filter((request) => Number(request.finished_at || 0) > 0)
+      .sort((a, b) => Number(a.finished_at || 0) - Number(b.finished_at || 0));
     const bucketHasSignal = chartBuckets.some((bucket) =>
       Number(bucket.requests || 0) ||
       Number(bucket.success || 0) ||
@@ -4458,8 +4496,7 @@ import {
       total_tokens: totals.total_tokens,
       cost_usd: totals.cost_usd,
     };
-    const fallbackUsage = currentUsageTotal(state.data.metrics?.counters || {});
-    const displayUsage = windowUsage.total_tokens > 0 ? windowUsage : fallbackUsage;
+    const displayUsage = windowUsage.total_tokens > 0 ? windowUsage : currentUsageTotal(state.data.metrics?.counters || {});
     const successRate = totals.requests ? Math.min(1, totals.success / totals.requests) : 1;
     const latencySamples = chartBuckets.filter((bucket) => Number(bucket.requests || 0) > 0 && Number(bucket.first_byte_ms_avg || 0) > 0);
     const latencyRequests = latencySamples.reduce((sum, bucket) => sum + Number(bucket.requests || 0), 0);
@@ -4504,13 +4541,18 @@ import {
       },
     });
     bindTrafficChartInspection(target);
+    if (hasUsage) {
+      lastTrafficInputs = inputs;
+    }
   }
 
+  const inspectedCharts = new WeakSet();
   function bindTrafficChartInspection(target) {
     const shell = target?.querySelector(".traffic-chart-shell");
     const tooltip = shell?.querySelector("[data-traffic-tooltip]");
     const guide = shell?.querySelector("[data-traffic-guide]");
-    if (!shell || !tooltip || !guide) return;
+    if (!shell || !tooltip || !guide || inspectedCharts.has(shell)) return;
+    inspectedCharts.add(shell);
     const time = tooltip.querySelector("[data-traffic-tooltip-time]");
     const rows = Array.from(tooltip.querySelectorAll("[data-traffic-tooltip-row]"));
 
@@ -4549,15 +4591,15 @@ import {
       tooltip.hidden = false;
     };
 
-    shell.querySelectorAll("[data-traffic-bucket]").forEach((bucket) => {
-      bucket.addEventListener("pointerenter", () => show(bucket));
-      bucket.addEventListener("focus", () => show(bucket));
-      bucket.addEventListener("keydown", (event) => {
-        if (event.key === "Escape") {
-          hide();
-          bucket.blur();
-        }
-      });
+    // SVG buckets change on refresh. Delegate once to the surviving shell.
+    const inspect = (event) => show(event.target.closest("[data-traffic-bucket]"));
+    shell.addEventListener("pointerover", inspect);
+    shell.addEventListener("focusin", inspect);
+    shell.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && event.target.matches("[data-traffic-bucket]")) {
+        hide();
+        event.target.blur();
+      }
     });
     shell.addEventListener("pointerleave", hide);
     shell.addEventListener("focusout", (event) => {
@@ -4944,15 +4986,13 @@ import {
       ? Array.from({ length: tickCount }, (_, index) => enriched[Math.round((index * (enriched.length - 1)) / (tickCount - 1))])
       : enriched;
 
+    const tickFormat = new Intl.DateTimeFormat(undefined, currentTimeRange() === timeRanges["7d"]
+      ? { month: "2-digit", day: "2-digit" }
+      : { hour: "2-digit", minute: "2-digit" });
     const shortDate = (ts) => {
       const n = Number(ts || 0);
       if (!n) return "-";
-      const d = new Date(n * 1000);
-      const range = currentTimeRange();
-      const opts = range === timeRanges["7d"]
-        ? { month: "2-digit", day: "2-digit" }
-        : { hour: "2-digit", minute: "2-digit" };
-      return d.toLocaleString(undefined, opts);
+      return tickFormat.format(n * 1000);
     };
 
     const xTicksHtml = xTicks.map((point) => `
@@ -5258,22 +5298,21 @@ import {
     const presets = status.provider_presets || [];
     const presetChips = presets.length
       ? `<div class="onboarding-presets">
-          <span class="onboarding-presets-label">Detected env vars (zero-config):</span>
+          <span class="onboarding-presets-label">${iconSvg("server")}</span>
           ${presets.slice(0, 6).map((p) => `<span class="onboarding-preset-chip" title="${escapeHtml(p.env_var)}">${escapeHtml(p.name)}</span>`).join("")}
         </div>`
       : "";
     updateDOM(target, `
       <div class="onboarding-banner">
-        <div class="onboarding-banner-icon">${iconSvg("settings")}</div>
         <div class="onboarding-banner-content">
-          <h3>${zeroConfig ? "Zero-config mode active" : "Welcome! Get started in seconds"}</h3>
-          <p>${zeroConfig
-            ? "Providers were auto-detected from environment variables. Create a config.json for full control, or add more providers below."
-            : "No providers are configured yet. Set environment variables like OPENAI_API_KEY for zero-config, or manually add a provider."}</p>
+          ${zeroConfig ? `<h3>${getLang() === "zh" ? "环境变量已接入" : "Environment connected"}</h3>` : ""}
           ${presetChips}
           <div class="onboarding-banner-actions">
-            <button class="button primary" type="button" id="onboardingAddProvider" data-goto-modal="addProvider">Add Provider</button>
-            <button class="button secondary" type="button" data-view-target="config">View Config</button>
+            <button class="button primary" type="button" id="onboardingAddProvider" data-goto-modal="addProvider">${iconSvg("plus")}${escapeHtml(t("form.add_provider_title"))}</button>
+            ${iconSvg("arrow-right")}
+            <button class="button secondary" type="button" data-view-target="playground">${iconSvg("message")}${escapeHtml(t("nav.playground"))}</button>
+            ${iconSvg("arrow-right")}
+            <button class="button secondary" type="button" data-view-target="config">${iconSvg("settings")}${escapeHtml(t("nav.config"))}</button>
           </div>
         </div>
       </div>
@@ -5402,6 +5441,7 @@ import {
     bindViewTargetButtons();
   }
 
+  let lastRequestRows;
   function renderRequestsTable() {
     const data = state.data.requests || {};
     const items = Array.isArray(data.items) ? data.items : [];
@@ -5432,8 +5472,16 @@ import {
     updateDOM(vitalsTarget, requestPageVisuals(items));
     updateDOM(paginationTarget, requestPagination(total, currentPage, totalPages, items));
     if (!items.length) {
+      lastRequestRows = null;
       updateDOM(target, `<div class="empty pad">${escapeHtml(t("req.no_matching"))}</div>`);
       bindRequestPagination(paginationTarget, totalPages);
+      updateRequestSelectionUi(pageRoot, items);
+      return;
+    }
+    // Runtime ticks reuse the page snapshot. Pagination and filter controls
+    // above still update while navigation waits for the next page.
+    const lang = getLang();
+    if (lastRequestRows?.items === items && lastRequestRows.lang === lang) {
       updateRequestSelectionUi(pageRoot, items);
       return;
     }
@@ -5459,6 +5507,7 @@ import {
         </table>
       </div>
     `);
+    lastRequestRows = { items, lang };
     bindRequestRowInteractions(target);
     bindRequestPagination(paginationTarget, totalPages);
     updateRequestSelectionUi(pageRoot, items);
@@ -5657,20 +5706,13 @@ import {
   }
 
   function bindRequestRowInteractions(root) {
-    root.querySelectorAll("[data-request-row]").forEach((row) => {
-      if (row.dataset.bounddatarequestrow) return;
-      row.dataset.bounddatarequestrow = "1";
-      const open = () => {
-        const requestId = row.dataset.requestRow || "";
-        if (requestId) openRequestDetail(requestId);
-      };
-      row.addEventListener("click", (event) => {
-        if (event.target.closest("input, button, a")) return;
-        open();
-      });
-    });
-    root.querySelectorAll("[data-request-open]").forEach((button) => {
-      button.addEventListener("click", () => openRequestDetail(button.dataset.requestOpen || ""));
+    if (root.dataset.requestRowsBound) return;
+    root.dataset.requestRowsBound = "1";
+    root.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-request-open]");
+      if (!button && event.target.closest("input, button, a")) return;
+      const requestId = button?.dataset.requestOpen || event.target.closest("[data-request-row]")?.dataset.requestRow;
+      if (requestId) openRequestDetail(requestId);
     });
   }
 
@@ -5926,17 +5968,17 @@ import {
     const keyStats = providerKeyStats(runtimeKeys, configKeys);
     const formatNames = enabledFormats(formats);
     const __t1 = performance.now();
-    const modelItems = providerModelItems(name, capability);
-    const __t2 = performance.now();
     const routeModels = providerRouteModels(name);
+    const __t2 = performance.now();
+    const modelItems = providerModelItems(name, capability, routeModels);
     const __t3 = performance.now();
     const activity = providerActivity(name);
     const compatibilityCircuits = (state.data.status?.router?.compatibility_circuits?.entries || [])
       .filter((entry) => entry.provider === name);
     const runtimeState = providerRuntimeState(runtime, keyStats, config);
     const __t4 = performance.now();
-    window.__perfMark && window.__perfMark("viewModel.modelItems[" + name + "]", __t2 - __t1);
-    window.__perfMark && window.__perfMark("viewModel.routeModels[" + name + "]", __t3 - __t2);
+    window.__perfMark && window.__perfMark("viewModel.modelItems[" + name + "]", __t3 - __t2);
+    window.__perfMark && window.__perfMark("viewModel.routeModels[" + name + "]", __t2 - __t1);
     window.__perfMark && window.__perfMark("viewModel.total[" + name + "]", __t4 - __t0);
     return {
       name,
@@ -6036,7 +6078,7 @@ import {
     return state.data.status?.models?.providers?.[provider] || {};
   }
 
-  function providerModelItems(name, capability) {
+  function providerModelItems(name, capability, routeModels = providerRouteModels(name)) {
     // modelCapabilityItemsMemo returns a shared cached array; copy it before
     // appending the provider-specific provider_model_map / route entries so the
     // cache stays pristine for other callers (e.g. modelCapabilityCard).
@@ -6067,7 +6109,7 @@ import {
       }
     });
     const legacyRouteRefs = [];
-    providerRouteModels(name).forEach((model) => {
+    routeModels.forEach((model) => {
       const normalized = String(model || "").trim().toLowerCase();
       if (!normalized || visibleLabels.has(normalized)) return;
       if (replacedLegacyNames.has(String(model || "").trim())) {
@@ -6301,15 +6343,23 @@ import {
     return `, ${t("prov.models.variant_aria", { count: fmtInt(item.variantCount), warnings: fmtInt(item.variantWarnings) })}`;
   }
 
+  let routeIndex;
   function providerRouteModels(name) {
-    const routes = state.data.config?.models?.routes || {};
-    return Object.entries(routes)
-      .filter(([_model, route]) => {
-        const providers = routeProviderItems(route?.providers);
-        return providers.some((item) => item.name === name);
-      })
-      .map(([model]) => String(model))
-      .sort((a, b) => a.localeCompare(b));
+    const routes = state.data.config?.models?.routes;
+    if (!routes) return [];
+    // A route can mention the same provider more than once with different
+    // weights. Each provider should still list that model exactly once.
+    if (routeIndex?.routes !== routes || routeIndex.version !== state.data.version) {
+      const byProvider = new Map();
+      for (const [model, route] of Object.entries(routes)) {
+        for (const item of routeProviderItems(route?.providers)) {
+          if (!byProvider.has(item.name)) byProvider.set(item.name, new Set());
+          byProvider.get(item.name).add(model);
+        }
+      }
+      routeIndex = { routes, version: state.data.version, byProvider };
+    }
+    return Array.from(routeIndex.byProvider.get(name) || []).sort((a, b) => a.localeCompare(b));
   }
 
   function providerActivity(name) {
@@ -6506,10 +6556,11 @@ import {
 
   // Rows open the same drawer as the cards; button clicks inside a row keep
   // their own action and must not bubble into the drawer open.
+  const boundProviderRows = new WeakSet();
   function bindProviderRows(target) {
     target.querySelectorAll("[data-provider-row]").forEach((row) => {
-      if (row.dataset.boundproviderrow) return;
-      row.dataset.boundproviderrow = "1";
+      if (boundProviderRows.has(row)) return;
+      boundProviderRows.add(row);
       const open = () => openProviderDrawer(row.dataset.providerRow || "");
       row.addEventListener("click", (event) => {
         if (event.target.closest("button, a, input, select, label")) return;
@@ -6926,10 +6977,11 @@ import {
     return d;
   }
 
+  const boundProviderCards = new WeakSet();
   function bindProviderCards(target) {
     target.querySelectorAll("[data-provider-open]").forEach((button) => {
-      if (button.dataset.bounddataprovideropen) return;
-      button.dataset.bounddataprovideropen = "1";
+      if (boundProviderCards.has(button)) return;
+      boundProviderCards.add(button);
       const open = () => openProviderDrawer(button.dataset.providerOpen || "");
       button.addEventListener("click", (event) => {
         // Whole-card open: nested action buttons and links keep their own
@@ -8310,7 +8362,7 @@ import {
 
   function renderModelCapabilities() {
     const target = el("modelCapabilities");
-    if (!target) return;
+    if (!target || target.hidden) return;
     // Only skip while a control inside this block has focus; previously this
     // guarded on the whole #providersView, which blocked model discovery
     // updates whenever any provider card had focus.
@@ -8883,10 +8935,11 @@ import {
     return `<span class="refresh-spinner" aria-hidden="true">${iconSvg("rotate")}</span>`;
   }
 
+  const boundActionButtons = new WeakSet();
   function bindActionButtons(root) {
     root.querySelectorAll("[data-action-path]").forEach((button) => {
-      if (button.dataset.bounddataactionpath) return;
-      button.dataset.bounddataactionpath = "1";
+      if (boundActionButtons.has(button)) return;
+      boundActionButtons.add(button);
       button.addEventListener("click", async () => {
         const path = `/-/admin${button.dataset.actionPath}`;
         await runExclusiveUiAction(`action:${path}`, async () => {
