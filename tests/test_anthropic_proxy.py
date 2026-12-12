@@ -247,7 +247,7 @@ class AnthropicProxyTests(unittest.TestCase):
         self.assertEqual(fake_router.iter_calls[0]["client_format"], "anthropic_messages")
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["anthropic_messages", "chat_completions", "responses"],
+            ["anthropic_messages", "chat_completions", "responses", "google_generate"],
         )
         self.assertEqual(fake_router.successes[0].upstream_format, "anthropic_messages")
 
@@ -390,7 +390,7 @@ class AnthropicProxyTests(unittest.TestCase):
         self.assertEqual(content_type, "text/event-stream")
         self.assertEqual(body, b"".join(lines).decode("utf-8"))
         self.assertEqual(fake_client.calls[0]["payload"]["stream"], True)
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses", "google_generate"])
 
         snap = obs.snapshot()
         self.assertEqual(snap["counters"]["usage"]["total_tokens"], 18)
@@ -416,7 +416,7 @@ class AnthropicProxyTests(unittest.TestCase):
                 self.run_server_post("/anthropic/v1/messages", {"model": "client-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20, "thinking": {"type": "enabled", "budget_tokens": 8}})
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["anthropic_messages", "chat_completions", "responses"],
+            ["anthropic_messages", "chat_completions", "responses", "google_generate"],
         )
 
     def test_strict_semantic_conversion_allows_explicit_thinking_mapping(self):
@@ -443,7 +443,7 @@ class AnthropicProxyTests(unittest.TestCase):
 
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["anthropic_messages", "chat_completions", "responses"],
+            ["anthropic_messages", "chat_completions", "responses", "google_generate"],
         )
         events = obs.snapshot()["recent_requests"][0]["routing_trace"]
         self.assertTrue(
@@ -477,7 +477,7 @@ class AnthropicProxyTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"]["code"], "no_eligible_candidate")
         self.assertEqual(body["error"]["owner"], "proxy_routing")
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses", "google_generate"])
 
     def test_anthropic_streaming_allows_responses_fallback(self):
         fake_router = FakeRouter([self.attempt("responses")])
@@ -510,7 +510,7 @@ class AnthropicProxyTests(unittest.TestCase):
         self.assertIn("event: message_stop", body)
         self.assertEqual(fake_client.calls[0]["payload"]["model"], "provider-model")
         self.assertTrue(fake_client.calls[0]["payload"]["stream"])
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses", "google_generate"])
 
     def test_anthropic_forced_tool_choice_downgrades_to_auto_on_thinking_mode_error(self):
         upstream_response = {
@@ -651,7 +651,7 @@ class AnthropicProxyTests(unittest.TestCase):
         self.assertEqual(body["type"], "message")
         self.assertEqual(body["content"][0]["type"], "tool_use")
         self.assertEqual(body["content"][0]["id"], "call_2")
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["anthropic_messages", "chat_completions", "responses", "google_generate"])
 
     def test_anthropic_retries_next_provider_when_visible_output_is_empty_after_length_cutoff(self):
         first = self.named_attempt("opencode", "chat_completions", 1)

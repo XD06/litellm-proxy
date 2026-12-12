@@ -241,7 +241,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertEqual(fake_router.iter_calls[0]["client_format"], "responses")
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["responses", "chat_completions", "anthropic_messages"],
+            ["responses", "chat_completions", "anthropic_messages", "google_generate"],
         )
         self.assertEqual(fake_router.successes[0].upstream_format, "responses")
 
@@ -310,7 +310,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertEqual(content_type, "text/event-stream")
         self.assertEqual(body, b"".join(lines).decode("utf-8"))
         self.assertEqual(fake_client.calls[0]["payload"]["stream"], True)
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
 
         snap = obs.snapshot()
         self.assertEqual(snap["counters"]["usage"]["total_tokens"], 10)
@@ -595,7 +595,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertEqual(body["object"], "response")
         self.assertEqual(body["output"][0]["type"], "function_call")
         self.assertEqual(body["output"][0]["call_id"], "toolu_2")
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
 
     def test_responses_to_deepseek_anthropic_upstream_fills_missing_thinking_block(self):
         fake_router = FakeRouter([self.named_attempt("deepseek", "anthropic_messages", 1)])
@@ -715,7 +715,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertIn("event: response.completed", body)
         self.assertEqual(fake_client.calls[0]["payload"]["model"], "provider-model")
         self.assertTrue(fake_client.calls[0]["payload"]["stream"])
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
 
     def test_responses_streaming_chat_fallback_ignores_blank_reasoning(self):
         fake_router = FakeRouter([self.attempt("chat_completions")])
@@ -778,7 +778,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertIn("event: response.completed", body)
         self.assertEqual(fake_client.calls[0]["payload"]["model"], "provider-model")
         self.assertTrue(fake_client.calls[0]["payload"]["stream"])
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
 
     def test_previous_response_id_keeps_cross_format_fallback_eligible_for_local_expansion(self):
         fake_router = FakeRouter([])
@@ -786,7 +786,7 @@ class ResponsesProxyTests(unittest.TestCase):
             self.run_server_post("/v1/responses", {"model": "client-model", "input": "hi", "previous_response_id": "resp_old"})
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["responses", "chat_completions", "anthropic_messages"],
+            ["responses", "chat_completions", "anthropic_messages", "google_generate"],
         )
 
     def test_missing_previous_response_returns_owned_conversion_error_without_provider_penalty(self):
@@ -819,7 +819,7 @@ class ResponsesProxyTests(unittest.TestCase):
                 },
             )
         call = fake_router.iter_calls[0]
-        self.assertEqual(call["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(call["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
         self.assertEqual(call["compatibility_profile"], "plain")
 
     def test_responses_streaming_requires_supported_stream_upstream(self):
@@ -837,7 +837,7 @@ class ResponsesProxyTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"]["code"], "no_eligible_candidate")
         self.assertEqual(body["error"]["owner"], "proxy_routing")
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["responses", "chat_completions", "anthropic_messages", "google_generate"])
 
 
 if __name__ == "__main__":

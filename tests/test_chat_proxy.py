@@ -323,7 +323,7 @@ class ChatProxyTests(unittest.TestCase):
         self.assertEqual(fake_router.iter_calls[0]["client_format"], "chat_completions")
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["chat_completions", "responses", "anthropic_messages"],
+            ["chat_completions", "responses", "anthropic_messages", "google_generate"],
         )
 
     def test_chat_tool_history_can_fallback_to_responses_upstream(self):
@@ -737,7 +737,7 @@ class ChatProxyTests(unittest.TestCase):
         self.assertEqual(content_type, "text/event-stream")
         self.assertEqual(body, b"".join(lines).decode("utf-8"))
         self.assertEqual(fake_client.calls[0]["payload"]["stream"], True)
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages", "google_generate"])
 
         snap = obs.snapshot()
         self.assertEqual(snap["counters"]["usage"]["total_tokens"], 5)
@@ -884,7 +884,7 @@ class ChatProxyTests(unittest.TestCase):
         self.assertIn('"finish_reason": "stop"', body)
         self.assertEqual(fake_client.calls[0]["payload"]["model"], "provider-model")
         self.assertTrue(fake_client.calls[0]["payload"]["stream"])
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages", "google_generate"])
 
     def test_chat_streaming_allows_anthropic_messages_fallback(self):
         fake_router = FakeRouter([self.attempt("anthropic_messages")])
@@ -918,7 +918,7 @@ class ChatProxyTests(unittest.TestCase):
         self.assertIn('"finish_reason": "stop"', body)
         self.assertEqual(fake_client.calls[0]["payload"]["model"], "provider-model")
         self.assertTrue(fake_client.calls[0]["payload"]["stream"])
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages", "google_generate"])
 
     def test_structured_output_can_use_cross_format_fallback(self):
         fake_router = FakeRouter([])
@@ -926,7 +926,7 @@ class ChatProxyTests(unittest.TestCase):
             self.run_server_post("/v1/chat/completions", {"model": "client-model", "messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}})
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["chat_completions", "responses", "anthropic_messages"],
+            ["chat_completions", "responses", "anthropic_messages", "google_generate"],
         )
 
     def test_transport_only_stream_options_do_not_disable_cross_format_fallback(self):
@@ -944,7 +944,7 @@ class ChatProxyTests(unittest.TestCase):
             )
         self.assertEqual(
             fake_router.iter_calls[0]["allowed_upstream_formats"],
-            ["chat_completions", "responses", "anthropic_messages"],
+            ["chat_completions", "responses", "anthropic_messages", "google_generate"],
         )
     def test_chat_streaming_requires_native_chat_upstream(self):
         fake_router = FakeRouter([])
@@ -961,7 +961,7 @@ class ChatProxyTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertEqual(body["error"]["code"], "no_eligible_candidate")
         self.assertEqual(body["error"]["owner"], "proxy_routing")
-        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages"])
+        self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages", "google_generate"])
 
 
 if __name__ == "__main__":
