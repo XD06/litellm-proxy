@@ -283,7 +283,10 @@
     // GET /v1/models 的本地快照策略：
     // - first_healthy_provider：返回首个健康 provider 的已发现模型快照（默认）
     // - union：返回所有启用 provider 的已发现模型并集；失败/刷新中会保留 last-known-good
-    "models_source": "first_healthy_provider"
+    "models_source": "first_healthy_provider",
+
+    // models_source = "union" 全量刷新时跨 provider 并发拉取的总体超时预算（秒）
+    "refresh_total_timeout_s": 8
   },
 
   // ★ 后台网络任务让路（QoS）：即时请求永远优先，后台任务闲时才跑。

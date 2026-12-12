@@ -90,8 +90,9 @@
 
 ### 2.6 监控与审计 (Observability & Stats)
 * **`GET /-/admin/stats`**：获取系统全局及各供应商的请求成功率、延迟百分位数、Token 消耗与费用统计。
-* **`GET /-/admin/history`**：获取近期请求的详细调用链追踪记录（包含每轮 Attempt、上游响应时延、状态码）。
-* **`GET /-/admin/health`**：获取各供应商节点的实时探针健康度与冷却剩余时间。
+* **`GET /-/admin/history`**：获取近期请求的详细调用链追踪记录（包含每轮 Attempt、上游响应时延、状态码；客户端断流统一记录为 `499 client_disconnected`，不误判惩罚上游供应商与密钥）。
+* **`GET /-/admin/health`**：获取各供应商节点的实时探针健康度与冷却剩余时间；`/-/admin/metrics` 携带的 `patrol_state` 含断点续扫 `cursor` 与已完成键集 `swept_keys`。
+* **缓存与压缩协议**：控制台静态资源与符合条件的 JSON 响应（`Accept-Encoding: gzip`）支持 `ETag` / `If-None-Match` (`304 Not Modified`) 与 `gzip` 传输压缩（`Vary: Accept-Encoding`）。
 * **`GET /-/admin/models/usage`**：按**客户端模型 id** 聚合的用量列表（控制台「模型数据」子视图的数据源）。
   * 查询参数：`range`（`24h` / `7d` / `30d` / `90d` / `1y` / `all` / `custom`，默认 `7d`）、`query`（模型名过滤）、`sort`（`calls` 等）与 `order`（`asc|desc`）、`limit`（默认 50）与 `offset`、`start` / `end`（epoch 秒）、`provider`、`client_format`。
   * 与 `usage-statistics/*` **共用同一套区间解析**（`history_store._usage_window`）：`custom` 缺少 `start`/`end` 或 `start >= end` → **400** `custom range requires start < end`；相对区间只设**下界**（`end` 仅在显式传入或 `custom` 时生效），避免把与 `now` 同一秒写入的行排除。此前该端点只认 24h/7d/30d，其余区间被静默当作"无时间过滤"。

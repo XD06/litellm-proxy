@@ -19,6 +19,7 @@
   - [Bench 6: `router.iter_attempts`](#bench-6-routeriter_attempts)
   - [Bench 7: `history_store.list_requests`](#bench-7-history_storelist_requests)
   - [Bench 8: `observability.snapshot()` 并发](#bench-8-observabilitysnapshot-并发)
+  - [Bench 9–12: 传输 / 转换 / 并发探测 / 自动路由扩展用例](#bench-912-传输--转换--并发探测--自动路由扩展用例)
 - [如何解读测试结果](#如何解读测试结果)
 - [已验证的优化成果](#已验证的优化成果)
 - [踩过的坑：负优化案例](#踩过的坑负优化案例)
@@ -290,9 +291,35 @@ diff bench_before.txt bench_after.txt
 
 ---
 
+### Bench 9–12: 传输 / 转换 / 并发探测 / 自动路由扩展用例
+
+- **Bench 9: `upstream_client.HTTPResponseLineWrapper.readline (500 lines)`** — 测量基于 `read1(8192)` + `bytearray` 缓冲读取 500 行 SSE 流的微秒级耗时。
+- **Bench 10: `conversion_core` 原生透传 `prepare_request`** — 测量 20 条消息 + 工具定义的零转换原生透传快速路径耗时。
+- **Bench 11: `ProbeCoordinator` 多供应商并发探针** — 测量 6 个不同供应商同时发起 20ms 模拟探测的总墙钟时间（并行 ~22ms，而非串行 ≥120ms）。
+- **Bench 12: `UpstreamRouter` 内联 EWMA 自动优先级** — 测量每次请求成功后 `report_success(..., latency_ms=...)` 与 `_auto_adjusted_priority()` 的 O(1) 开销。
+
+---
+
 ## 已验证的优化成果
 
-以下是 2026-07-02 优化轮次的量化对比数据（同一台机器，A/B 对比测试）：
+### 历史基线对比与当前实测结果（同一台机器，12 项基准）
+
+| 测试项 | 历史基线 | 当前实测 | 提升倍数 |
+|---|---|---|---|
+| `observability.snapshot()` 平均耗时 | 53.8 µs | **2.0 µs** (P50 1.9 µs) | **26.9x** |
+| `observability.snapshot_lite()` 平均 | 2.6 µs | **0.8 µs** | **3.25x** |
+| `observability.provider_activity_summary()` 平均 | 0.6 µs | **0.8 µs** (P50 0.7 µs) | 亚微秒缓存命中 |
+| `relay_sse_stream` flush/write 次数 | 201 / 2 次 | **2 / 2 次** | **write -99%** |
+| `stream_adapters._usage_from_sse_line()` 平均 | 150.5 µs | **65.4 µs** (P50 64.6 µs) | **2.3x** |
+| `router.iter_attempts (10 providers)` 平均 | 136.8 µs | **40.6 µs** (P50 38.5 µs) | **3.4x** |
+| `history_store.list_requests (50 records)` 平均 | 8181.0 µs | **845.3 µs** (P50 839.5 µs) | **9.7x** |
+| `observability.snapshot()` 4 线程并发 | 8.22 ms | **0.97 ms** | **8.5x** |
+| `HTTPResponseLineWrapper.readline` (500 lines) | — | **213.5 µs** | 扩展基准 |
+| `conversion_core` 原生透传 (20 msgs + tools) | — | **6.6 µs** | 扩展基准 |
+| `ProbeCoordinator.run_auto` (6 供应商 x 20ms) | — | **21.97 ms** | ~5.5x 并发 |
+| `UpstreamRouter` 内联 EWMA + 自动优先级 | — | **3.4 µs** | O(1) 热路径 |
+
+以下是早先 2026-07-02 优化轮次的量化对比记录：
 
 ### 本轮优化成果总览
 

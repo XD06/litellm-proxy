@@ -61,8 +61,8 @@
 |:---:|---|---|
 | 🔄 | **Three-Format Conversion** | Bidirectional conversion between `chat_completions` ↔ `responses` ↔ `anthropic_messages`, including streaming SSE with text, reasoning/thinking blocks, and tool calls |
 | 🌐 | **Google Gemini Upstream** | Native `generateContent` as an **upstream-only** provider format (non-streaming + SSE): tools with parallel calls, thinking parts, `thinkingBudget`/`thinkingLevel` across 2.5/3.x generations, and `thought_signature` replay (psf round-trip → bounded store → dummy fallback) so multi-turn agent loops never break |
-| 🧠 | **Smart Routing** | 5 routing modes: priority failover, round-robin, weighted rotation, random, and **auto mode** with real-time health-score-based priority adjustment |
-| 🛡️ | **Failover & Cooldown** | Per-key and per-provider cooldown, retry policies, candidate de-duplication — resilient by design |
+| 🧠 | **Smart Routing** | 5 routing modes (`priority_failover`, `round_robin`, `weighted_rr`, `random`, and **`auto`**) with O(1) inline EWMA latency/failure priority adjustment and health scoring |
+| 🛡️ | **Failover & Cooldown** | Per-key and per-provider cooldown, fail-fast timeout failover, client disconnect cancellation (`499` without key penalty), and parallel health patrol |
 | 📈 | **Observability** | SQLite-persisted request history, per-attempt latency attribution, routing explainability, token/cost estimation |
 | 🖥️ | **Web Dashboard** | Provider health cards with latency charts, request traces, routing config, model catalog (variant groups / static / renames / discovery), built-in Playground, audit logs |
 | ⚡ | **Runtime Config** | Three-layer overlay (`config.json → runtime_config.json → env vars`) with tombstone-based deletion; all mutations `RLock`-serialized |

@@ -84,21 +84,21 @@ POST /v1/chat/completions 或 /v1/responses 或 /anthropic/v1/messages
 Dashboard / Admin 写入 → `config_manager` 合并 overlay（tombstone = `null` 表示删除基配置条目）→ 下一个请求的 `RuntimeContext` 快照即生效，无需重启。
 
 ### 3.3 模型发现
-provider/keys/format 变更或后台触发 → `model_discovery_queue` → 拉取各 provider `/v1/models` → `model_registry` 归一为 canonical 模型表；发现失败时保留 last-known 模型，不静默清空。Google 原生供应商走 `/v1beta/models`，其 `{"models":[...]}` 响应会被归一为通用 `{"data":[...]}` 形态消费（剥 `models/` 前缀、按 `supportedGenerationMethods` 过滤掉不支持 `generateContent` 的模型），鉴权同为 `x-goog-api-key`。聚合供应商的厂商副本（`sail/...`、`runware/...` 同一基础模型）归一为单一 canonical 并记录 1 对多 `variant_map`：任一副本未被禁用 canonical 即对 `/v1/models` 可见，路由按副本顺序故障转移。
+provider/keys/format 变更或后台触发 → `model_discovery_queue`（默认 4 工作线程 + `Condition` 即时唤醒）→ `model_registry` 并发按 key 拉取各 provider `/v1/models`（不可达 `(base_url, proxy_url)` 与 401/403 自动短路）并归一为 canonical 模型表；`union` 模式受 `models.refresh_total_timeout_s` 非阻塞截止保护；发现失败时保留 last-known 模型，不静默清空。Google 原生供应商走 `/v1beta/models`，其 `{"models":[...]}` 响应会被归一为通用 `{"data":[...]}` 形态消费（剥 `models/` 前缀、按 `supportedGenerationMethods` 过滤掉不支持 `generateContent` 的模型），鉴权同为 `x-goog-api-key`。聚合供应商的厂商副本（`sail/...`、`runware/...` 同一基础模型）归一为单一 canonical 并记录 1 对多 `variant_map`：任一副本未被禁用 canonical 即对 `/v1/models` 可见，路由按副本顺序故障转移。
 
 ### 3.3.1 后台网络让路（QoS）
 即时请求永远优先：有真实请求在途、或最后一个请求结束后 `background.quiet_window_s` 秒内，后台网络任务（模型发现、AA 价格抓取、启动 AA 预取）自动推迟并按短间隔重试，网络空闲后才执行（健康探测另有 in_flight 避让与代数熔断）。手动触发的操作（刷新模型、测试按钮）走紧急通道不受窗口限制；被连续推迟超过 `background.max_defer_s` 的任务会执行一次防饿死。即时请求处理路径本身无任何同步网络操作。
 
 ### 3.4 健康探测与自动路由
-预检（Readiness Probe，配置键 `idle_*`，自适应 30s~6h，按档位缩广度、失败轮退避） + 巡检（Full Sweep，配置键 `patrol_*`，6-12h 随机全量扫描，被真实请求打断后 ~10min 就近重排并按续扫游标继续） → `observability` 健康分 → `router` 在 `auto` 模式下按健康分动态调整 provider 优先级（`provider_select` 共 5 种模式：`priority_failover` / `round_robin` / `weighted_rr` / `random` / `auto`）。探测首字节预算按实测 p95 自适应；探测产生的"流打开但无首事件"只开平坦 120s 兼容性熔断（`probe_first_event_timeout`），不爬升级阶梯，避免毒化慢思考模型的路由；冷却未到期 key 不被重复探测，失败计数带时间衰减；探测事件落库 SQLite（`probe_events` 表），24h 计数与活动记录重启不丢。详见 `docs/HEALTH_CHECK_MECHANISM.md`。
+预检（Readiness Probe，配置键 `idle_*`，自适应 30s~6h，按档位缩广度、失败轮退避） + 巡检（Full Sweep，配置键 `patrol_*`，6-12h 随机全量扫描；`patrol_concurrency` 默认 6 并发扫不同供应商、非 `client_error` 候选模型早退、不可达端点同轮短路，被真实请求打断后 ~10min 就近重排并按 `cursor`/`swept_keys` 继续） → `ProbeCoordinator`（按 provider 隔离并发） → `observability` 健康分 + `router` 内联 O(1) EWMA `_live_metrics` → `router` 在 `auto` 模式下动态调整 provider 优先级（`provider_select` 共 5 种模式：`priority_failover` / `round_robin` / `weighted_rr` / `random` / `auto`）。探测首字节预算按实测 p95 自适应且 SSE 读采用单调 `read_deadline`；探测产生的"流打开但无首事件"只开平坦 120s 兼容性熔断（`probe_first_event_timeout`），不爬升级阶梯，避免毒化慢思考模型的路由；冷却未到期 key 不被重复探测，失败计数带时间衰减；探测事件落库 SQLite（`probe_events` 表），24h 计数与活动记录重启不丢。详见 `docs/HEALTH_CHECK_MECHANISM.md`。
 
 ## 4. 核心抽象与设计模式
 
-- **RuntimeContext 不可变快照** — 请求级访问全局状态一律先取快照，避免热更撕裂。
-- **Attempt 候选迭代** — `router.iter_attempts()` 惰性产出候选；`scheduler_policy.RetryDecision` 决定是否继续尝试与冷却范围。
+- **RuntimeContext 不可变快照** — 请求级访问全局状态一律先取快照，避免热更撕裂；热重载且传输配置不变时复用 `OpenAIUpstreamClient` 连接池，直连走无锁 `_direct_pool` + `TCP_NODELAY`。
+- **Attempt 候选迭代** — `router.iter_attempts()` 采用单锁快照读取、预计算凭证/兼容/排序缓存与 `Attempt(slots=True)` 惰性产出候选；`scheduler_policy.RetryDecision` 决定是否继续尝试与冷却范围，超时错误跳过同密钥重试实现快速故障转移。
 - **Tombstone 覆盖层** — overlay 中 `null` 值表示"删除基配置条目"；基配置条目移除后自动剪除不再需要的 tombstone。
-- **流式适配器契约** — 所有 stream 转换器/中继在客户端断开时优雅收尾并返回 `None`（失败信号），禁止抛二重异常。
-- **密钥掩码 + 计时安全鉴权** — 全链路掩码输出；Admin 鉴权用 `hmac.compare_digest`。
+- **流式适配器契约** — 所有 stream 转换器/中继通过 `_ClientWriteGuard` / `BufferedSSEWriter` 批量写并在客户端断开时抛出 `ClientDisconnectError`、返回 `499 client_disconnected`（优雅收尾且不触发上游 key 冷却），禁止抛二重异常。
+- **密钥掩码 + 计时安全鉴权** — 全链路掩码输出；Admin 鉴权用 `hmac.compare_digest`；控制台静态资源与大 JSON 响应支持 `ETag`/`304` 与按需 `gzip`。
 
 ## 5. 外部依赖与集成点
 
@@ -112,8 +112,8 @@ provider/keys/format 变更或后台触发 → `model_discovery_queue` → 拉�
 - **版本管理**：`pyproject.toml` 声明版本 `1.0.0`，但仓库尚无 git tag，发版流程待建立（见 CHANGELOG.md 顶部说明）。
 - **并发模型**：单进程多线程（`max_workers` 默认 20）承担全部请求与后台任务；流式长连接长期占用线程，高并发流式需调大 `max_workers` 或进程化。
 - **历史持久化**：SQLite 单文件、默认 30 天保留；长期留存依赖剪枝机制，暂无分库/分表方案。
-- **控制台产物未压缩**：`vite.config.js` 显式 `minify: false`——37 个 Node UI 测试直接断言源码/产物的正则子串；改动关键类名/结构须同步跑 `npm test`。
-- **文档漂移风险**：历史文档中测试数出现过 459 / 821 / 886 三个过期值；约定以 `python -m pytest tests/ --collect-only` 实测数为准（当前 1050 个 / 58 文件）。
+- **控制台产物未压缩**：`vite.config.js` 显式 `minify: false`——Node UI 测试直接断言源码/产物的正则子串；改动关键类名/结构须同步跑 `npm test`。
+- **文档漂移风险**：历史文档中测试数出现过 459 / 821 / 886 / 1050 等过期值；约定以 `python -m pytest tests/ --collect-only` 实测数为准（当前 1134 个 / 59 文件）。
 - **多线程共享状态**：热重载期间必须经快照或 RLock 访问共享状态；历史上曾修复 readline-of-closed-file、字典迭代中修改等竞态（2026-06~07 修复并测试固化）。
 
 ---

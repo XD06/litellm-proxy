@@ -40,12 +40,12 @@ LiteLLM Proxy（入口 `sse2json.py`，默认端口 4894）是位于 LLM 客户�
 
 - **固定 6-12h 随机间隔**（历史文档写的 1-3h 已过期），全量扫描每个 provider × 每个 key。间隔 = `patrol_interval_min_s + r × (patrol_interval_max_s - min)`（r 为本轮掷定的 0-1 比例）；**配置修改对当前周期实时生效**：巡检线程每 30s 重读 `health_monitor` 并按同一比例重映射 `next_run_at`（如 6-12h 已跑 9h 时改成 3-6h，则按比例折算 ~2h 后运行），窗口改小到已过时间以内时**立即触发本轮**（`_patrol_checker_loop`）。
 - **流式探测省 token**：`stream=true, max_tokens=16`（payload 为 `"Hi"`，历史教训：空 content 会被上游 400 误伤健康 key），读首个非 `[DONE]` 的 `data:` 事件即关连接。
-- **多候选模型**（`_collect_patrol_models`，来源优先级 key_recent_success → recent_success → capability → manual_map → static → route，上限 5 个），任一成功即健康；provider 级无候选模型时现场拉取 `/v1/models` 补救；单 key 无候选模型时记录 `skipped: no probe model` 事件（不再静默漏测）。
-- **探测间 3-5s 随机延迟**（`patrol_delay_s` + `patrol_delay_jitter_s`），跨 provider 也延迟。
-- **中断就近重排 + 断点续扫**：被真实请求打断的轮次在 ~10min 后重试（`_PATROL_RESCHEDULE_AFTER_INTERRUPT_S`），不再等下一个完整 6-12h 间隔——巡检是禁用 key 的主要恢复通道，不能被一个 in-flight 请求推迟半天。重试轮次从**续扫游标**（`_patrol_probe_schedule.cursor = {provider, key_index}`，每完成一个 key 前进一次）继续，而不是从最高优先级 provider 重新开始——否则高频流量下排在队尾的供应商可能长期轮不到；整轮扫完游标清除，游标指向的 provider 被移除时游标作废。轮次开始时遇真实请求在途同样标记 `postponed`（~10min 后重试），不再整轮跳过并等满 6-12h。
+- **多候选模型 + 非模型错误早退**（`_collect_patrol_models`，来源优先级 key_recent_success → recent_success → capability → manual_map → static → route，上限 5 个），任一成功即健康；只有明确属于 `client_error`（如 404 模型不可用）时才继续尝试下一个候选模型，网络/鉴权/5xx/超时等键级或上游级错误立即早退。provider 级无候选模型时现场拉取 `/v1/models` 补救；单 key 无候选模型时记录 `skipped: no probe model` 事件（不再静默漏测）。
+- **多供应商并发巡检 + 单供应商防突发延迟 + 不可达短路**：巡检通过线程池并发探测多个不同供应商（`patrol_concurrency`，默认 6；`ProbeCoordinator` 按 provider 隔离并串行化同一供应商），而同一供应商连续 key 之间仍保留随机间隔（`patrol_delay_s` + `patrol_delay_jitter_s`）。轮次内若某 `(base_url, proxy_url)` 发生 `network_error`，同一轮中共享该不可达端点的其余 key 直接记录 `action: "short_circuited"` 跳过慢超时等待；探测 SSE 读取采用严格单调 `read_deadline` 控制 socket 超时。
+- **中断就近重排 + 断点续扫**：被真实请求打断的轮次在 ~10min 后重试（`_PATROL_RESCHEDULE_AFTER_INTERRUPT_S`），不再等下一个完整 6-12h 间隔——巡检是禁用 key 的主要恢复通道，不能被一个 in-flight 请求推迟半天。第一个候选 key 优先同步执行以保障优先级/中断顺序语义，中断后通过 `_patrol_probe_schedule.cursor = {provider, key_index}` 与 `swept_keys` 记录已完成 key；整轮扫完两者一并清除，游标指向的 provider 被移除或重置时自动作废。轮次开始时遇真实请求在途同样标记 `postponed`（~10min 后重试），不再整轮跳过并等满 6-12h。
 - **手动触发** `_trigger_patrol_now()`，`_PATROL_TRIGGER_LOCK` 防并发重叠；有续扫游标时手动轮次同样从断点继续（扫完自动清零，重新获得完整覆盖）。
 - 每 provider 可配 `skip_patrol_probe`（预检对应 `skip_idle_probe`）。
-- 状态：`_patrol_probe_schedule = {last_run_at, last_run_duration_s, last_result, last_summary, next_run_at, interval_s, running, manual_trigger, cursor}`；`last_result ∈ {ok, partial, failed, skipped, interrupted, postponed}`。
+- 状态：`_patrol_probe_schedule = {last_run_at, last_run_duration_s, last_result, last_summary, next_run_at, interval_s, running, manual_trigger, cursor, swept_keys}`；`last_result ∈ {ok, partial, failed, skipped, interrupted, postponed}`。
 
 ### 3. 健康分数更新器（算分器，非探测器）
 
@@ -66,7 +66,7 @@ LiteLLM Proxy（入口 `sse2json.py`，默认端口 4894）是位于 LLM 客户�
 
 - **"流已打开但无首事件"（`first_event_timeout`）**：上报为 `probe_first_event_timeout` → **平坦 120s 兼容性熔断**（`scheduler_policy.PROBE_FIRST_EVENT_CIRCUIT_S`，可经 `retry.failure_policies.probe_first_event_timeout` 覆盖），**不爬** `provider_compat` 的 10/60/3600s 阶梯。理由：探测证据是连续的（每轮重测），短冷却 + 成功即清零已足够；升级阶梯只会把首字节慢的健康模型挡在路由外。下一次探测成功时 `report_success` 会清除该熔断。
 - **ProbeCoordinator（`probe_coordinator.py`）**：
-  - `run_auto`：串行化自动探测（同一时刻只跑一个）；执行前记录真实请求代数，若期间有真实请求到来则放弃；`probe_recent_success_s`（默认 600s）内该 provider+model 有真实成功则跳过。
+  - `run_auto`：按 provider 隔离并串行化同一供应商的自动探测（不同供应商可并发执行，大幅加快巡检）；执行前记录真实请求代数，若期间有真实请求到来则放弃；`probe_recent_success_s`（默认 600s）内该 provider+model 有真实成功则跳过。
   - `should_apply_failure`：同一 scope（provider+key+model+format）**连续窗口内 2 次失败**才上报 router；失败计数带 **600s 时间衰减**（`failure_decay_s`，陈旧证据不再武装处罚）；`key_invalid`/`quota_or_balance` 一次即上报。
 - **HTTP 错误**走 `_probe_error_type` 分类（401/403→key_invalid、429→rate_limited、402→quota_or_balance、5xx→server_error、4xx→client_error），按 `scheduler_policy.failure_policy_for_error_type` 冷却；模型级 404 只记录不惩罚 key。
 
@@ -126,6 +126,7 @@ Dashboard（预检/巡检运行时卡 · 健康分数环 · 手动触发 · 配�
   "patrol_delay_s": 3,
   "patrol_delay_jitter_s": 2,
   "patrol_first_byte_timeout_s": 15,
+  "patrol_concurrency": 6,
   "probe_recent_success_s": 600,
   "probe_max_tokens": 16
 }
