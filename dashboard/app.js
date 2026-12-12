@@ -470,6 +470,8 @@
 			modelUsageSort: "calls",
 			modelUsagePage: 0,
 			modelUsageLoading: false,
+			modelUsageStatus: "idle",
+			modelUsageError: "",
 			selectedRequestIds: /* @__PURE__ */ new Set(),
 			allMatchingSelected: false,
 			trafficChartMode: "requests",
@@ -482,7 +484,10 @@
 			settingsPricingQuery: "",
 			settingsPricingPage: 0,
 			settingsPricingLoading: false,
+			settingsPricingStatus: "idle",
+			settingsPricingError: "",
 			clientKeysAvailable: null,
+			clientKeysStatus: "idle",
 			providersPage: 0,
 			providersViewMode: "cards",
 			configProvidersPage: 0,
@@ -8447,6 +8452,61 @@
 		var _lastRenderedOverlayObject = null;
 		var _lastRenderedModelUsageObject = null;
 		var _lastRenderedUsageStatisticsObject = null;
+		var _deferredRenderAllPending = false;
+		var _deferredDrawerRenderPending = false;
+		var _lastRenderedDrawerCapStatus = "";
+		function createResourceLoader({ initialStatus = "idle" } = {}) {
+			return {
+				status: initialStatus,
+				seq: 0,
+				controller: null,
+				error: "",
+				start() {
+					if (this.controller) try {
+						this.controller.abort();
+					} catch (_err) {}
+					this.controller = typeof AbortController === "function" ? new AbortController() : null;
+					this.seq += 1;
+					this.status = "loading";
+					this.error = "";
+					return {
+						seq: this.seq,
+						signal: this.controller ? this.controller.signal : void 0
+					};
+				},
+				isCurrent(seq) {
+					return seq === this.seq;
+				},
+				succeed(seq) {
+					if (seq !== this.seq) return false;
+					this.status = "ready";
+					this.error = "";
+					this.controller = null;
+					return true;
+				},
+				fail(seq, err) {
+					if (seq !== this.seq) return false;
+					if (err && err.name === "AbortError") return false;
+					this.status = "error";
+					this.error = errorMessageFrom(err);
+					this.controller = null;
+					return true;
+				},
+				reset() {
+					if (this.controller) try {
+						this.controller.abort();
+					} catch (_err) {}
+					this.controller = null;
+					this.seq += 1;
+					this.status = "idle";
+					this.error = "";
+				}
+			};
+		}
+		function errorMessageFrom(err) {
+			if (!err) return "";
+			return String(err.message || err);
+		}
 		var _lastRenderedConversionDiagnosticsObject = null;
 		var _lastRenderedConfigLocale = "";
 		var _renderedHtmlByTarget = /* @__PURE__ */ new WeakMap();
@@ -8504,7 +8564,7 @@
 		function applyStatusPayload(status) {
 			const existingModels = state.data.status?.models;
 			state.data.status = status && typeof status === "object" ? status : {};
-			if (existingModels && !state.data.status.models) state.data.status.models = existingModels;
+			if (existingModels && (!state.data.status.models || !shouldAcceptModelCapabilitySnapshot(existingModels, state.data.status.models))) state.data.status.models = existingModels;
 			return state.data.status;
 		}
 		function acceptModelCapabilities(capabilities) {
@@ -8642,6 +8702,8 @@
 			} finally {
 				mutationScope.finish();
 				finishBusy();
+				clearDirty("#providerDrawer");
+				clearDirty("#providersTable");
 			}
 		}
 		function mergeRefreshArgs(previous, next) {
@@ -9101,10 +9163,20 @@
 			if (root && !(active.closest && active.closest(root))) return false;
 			if (active.matches?.("[data-refresh-safe-control]")) return false;
 			const tag = (active.tagName || "").toLowerCase();
-			if (tag === "input" || tag === "textarea" || tag === "select") return true;
+			if (tag === "textarea" || tag === "select") return true;
+			if (tag === "input") {
+				const inputType = String(active.type || "text").toLowerCase();
+				return ![
+					"button",
+					"submit",
+					"reset",
+					"checkbox",
+					"radio",
+					"search"
+				].includes(inputType);
+			}
 			if (active.isContentEditable) return true;
-			if (!root) return false;
-			return Boolean(active.closest && active.closest(root));
+			return false;
 		}
 		var _dirtyContainers = /* @__PURE__ */ new Set();
 		var _trackedFormSelectors = [
@@ -9123,7 +9195,14 @@
 			if (!target) return;
 			const tag = (target.tagName || "").toLowerCase();
 			if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
-			if (target.type === "search" || target.type === "button" || target.type === "submit") return;
+			if ([
+				"search",
+				"button",
+				"submit",
+				"reset",
+				"checkbox",
+				"radio"
+			].includes(target.type)) return;
 			if (target.matches?.("[data-refresh-safe-control]")) return;
 			for (const sel of _trackedFormSelectors) if (target.closest(sel)) {
 				_dirtyContainers.add(sel);
@@ -9899,7 +9978,7 @@
 				].includes(state.view) || state.providerDrawerName)) {
 					renderAll();
 					if (state.providerDrawerName) renderProviderDrawer({ force: true });
-				}
+				} else if (state.providerDrawerName && (result.models !== void 0 || result.status !== void 0) && !shouldPreserveContainer("#providerDrawer")) renderProviderDrawer();
 				if (!preserveNotice) setNotice("");
 				setConnection(true, `Updated ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`);
 				_maybeScheduleCapabilityFollowUp();
@@ -9928,6 +10007,25 @@
 			overview: 0,
 			requests: 0
 		};
+		function mergeProviderActivitySnapshot(incomingActivity) {
+			const incoming = incomingActivity?.providers || incomingActivity || {};
+			const prev = state.data.providerActivity || {};
+			const drawerName = state.providerDrawerName;
+			if (!drawerName || !prev[drawerName]) return incoming;
+			const prevEntry = prev[drawerName];
+			const nextEntry = incoming[drawerName];
+			if (!nextEntry || typeof nextEntry !== "object") return incoming;
+			const mergedEntry = { ...nextEntry };
+			if (!Array.isArray(nextEntry.events) && Array.isArray(prevEntry.events)) mergedEntry.events = prevEntry.events;
+			if (Array.isArray(prevEntry.probeEvents)) {
+				const incomingProbes = Array.isArray(nextEntry.probeEvents) ? nextEntry.probeEvents : [];
+				if (prevEntry.probeEvents.length > incomingProbes.length) mergedEntry.probeEvents = prevEntry.probeEvents;
+			}
+			return {
+				...incoming,
+				[drawerName]: mergedEntry
+			};
+		}
 		function applyRuntimeCore(result) {
 			const signature = runtimeSignature({
 				metrics: result.metrics,
@@ -9938,10 +10036,7 @@
 			if (signature && signature === _lastRuntimeCoreSignature) return false;
 			_lastRuntimeCoreSignature = signature;
 			if (result.metrics !== void 0) state.data.metrics = result.metrics;
-			if (result.providerActivity !== void 0) {
-				const activity = result.providerActivity || {};
-				state.data.providerActivity = activity.providers || activity || {};
-			}
+			if (result.providerActivity !== void 0) state.data.providerActivity = mergeProviderActivitySnapshot(result.providerActivity);
 			if (result.healthScores !== void 0) state.data.healthScores = result.healthScores;
 			if (result.routerSnapshot?.providers) state.data.status = {
 				...state.data.status || {},
@@ -10123,10 +10218,7 @@
 						state.data.metricsFull = result.metricsFull;
 						_lastMetricsFullAt = Date.now();
 					}
-					if (result.providerActivity !== void 0) {
-						const pa = result.providerActivity || {};
-						state.data.providerActivity = pa.providers || pa || {};
-					}
+					if (result.providerActivity !== void 0) state.data.providerActivity = mergeProviderActivitySnapshot(result.providerActivity);
 					if (result.healthScores !== void 0) state.data.healthScores = result.healthScores;
 					if (result.timeseries !== void 0) state.data.timeseries = result.timeseries;
 					if (result.status !== void 0) applyStatusPayload(result.status);
@@ -10205,11 +10297,12 @@
 		async function refreshCapabilitiesOnly() {
 			if (!state.adminKey || document.hidden) return false;
 			try {
-				if (acceptModelCapabilities(await apiGet("/-/admin/models/capabilities")) && state.view === "providers") {
+				const changed = acceptModelCapabilities(await apiGet("/-/admin/models/capabilities"));
+				if (changed && state.view === "providers") {
 					state.forceModelCapsRender = true;
 					renderModelCapabilities();
 					renderProviderDrawer();
-				}
+				} else if (changed && state.providerDrawerName) renderProviderDrawer();
 				_maybeScheduleCapabilityFollowUp();
 				return true;
 			} catch (_err) {
@@ -10277,7 +10370,11 @@
 			return Boolean(document.querySelector(".drawer.is-open:hover, .mobile-settings-drawer.is-open:hover"));
 		}
 		function renderAll({ force = false } = {}) {
-			if (!force && pointerOverOpenDrawer()) return;
+			if (!force && pointerOverOpenDrawer()) {
+				_deferredRenderAllPending = true;
+				return;
+			}
+			_deferredRenderAllPending = false;
 			const __t0 = performance.now();
 			renderTimeRangeControl();
 			const view = state.view || "overview";
@@ -10416,6 +10513,12 @@
 			if (viewName === "models") loadModelUsage();
 			else loadUsageStatistics();
 		}
+		var _clientKeysLoader = createResourceLoader();
+		var _settingsPricingLoader = createResourceLoader();
+		var _modelUsageLoader = createResourceLoader();
+		var _requestDetailLoader = createResourceLoader();
+		var _modelDrawerLoader = createResourceLoader();
+		var _usageModelDrawerLoader = createResourceLoader();
 		var SETTINGS_TABS = new Set([
 			"keys",
 			"pricing",
@@ -10517,29 +10620,39 @@
 		var CLIENT_KEYS_REFRESH_MS = 5e3;
 		var _clientKeysLoadedAt = 0;
 		var _clientKeysLoadPromise = null;
-		async function loadClientKeys() {
-			if (_clientKeysLoadInFlight) return _clientKeysLoadPromise || Promise.resolve();
-			if (state.clientKeysAvailable === true && Date.now() - _clientKeysLoadedAt < CLIENT_KEYS_REFRESH_MS) return Promise.resolve();
+		async function loadClientKeys({ force = false } = {}) {
+			if (!force && _clientKeysLoadInFlight) return _clientKeysLoadPromise || Promise.resolve();
+			if (!force && state.clientKeysAvailable === true && Date.now() - _clientKeysLoadedAt < CLIENT_KEYS_REFRESH_MS) return Promise.resolve();
+			const { seq, signal } = _clientKeysLoader.start();
 			_clientKeysLoadInFlight = true;
-			_clientKeysLoadPromise = (async () => {
+			state.clientKeysStatus = "loading";
+			const promise = (async () => {
 				try {
-					const data = await apiGet("/-/admin/client-keys");
+					const data = await apiGet("/-/admin/client-keys", { signal });
+					if (!_clientKeysLoader.isCurrent(seq)) return;
 					state.data.clientKeys = Array.isArray(data?.keys) ? data.keys : [];
 					state.clientKeysAvailable = true;
+					state.clientKeysStatus = "ready";
 					_clientKeysLoadedAt = Date.now();
+					_clientKeysLoader.succeed(seq);
 				} catch (err) {
+					if (!_clientKeysLoader.fail(seq, err)) return;
 					state.data.clientKeys = [];
 					state.clientKeysAvailable = false;
+					state.clientKeysStatus = "error";
 					setNotice(`client-keys load failed: ${err && err.message ? err.message : err}`, "bad", {
 						key: "settings:keys-load",
 						sticky: true
 					});
 				} finally {
-					_clientKeysLoadInFlight = false;
-					if (state.view === "settings") renderSettingsKeys();
+					if (_clientKeysLoader.isCurrent(seq)) {
+						_clientKeysLoadInFlight = false;
+						if (state.view === "settings") renderSettingsKeys();
+					}
 				}
 			})();
-			return _clientKeysLoadPromise;
+			_clientKeysLoadPromise = promise;
+			return promise;
 		}
 		/**
 		* Force a fresh client-key list and return it. Used by the request detail
@@ -10548,15 +10661,16 @@
 		* or a fire-and-forget load already in flight.
 		*/
 		async function ensureClientKeysFresh() {
-			if (_clientKeysLoadInFlight) await loadClientKeys();
 			_clientKeysLoadedAt = 0;
-			await loadClientKeys();
+			await loadClientKeys({ force: true });
 			return Array.isArray(state.data.clientKeys) ? state.data.clientKeys : [];
 		}
 		async function refreshClientKeys() {
+			_clientKeysLoadedAt = 0;
 			state.data.clientKeys = null;
 			state.clientKeysAvailable = null;
-			loadClientKeys();
+			state.clientKeysStatus = "idle";
+			return loadClientKeys({ force: true });
 		}
 		function renderSettingsKeys() {
 			const target = el("settingsKeysTable");
@@ -10769,27 +10883,41 @@
 				});
 			});
 		}
-		async function loadSettingsPricingCatalog() {
-			if (_settingsPricingLoadInFlight) return;
-			if (state.data.pricingCatalog) {
+		async function loadSettingsPricingCatalog({ force = false } = {}) {
+			if (!force && _settingsPricingLoadInFlight) return;
+			if (!force && state.data.pricingCatalog) {
+				state.settingsPricingStatus = "ready";
 				renderSettingsPricingCatalog();
 				return;
 			}
+			const { seq, signal } = _settingsPricingLoader.start();
 			_settingsPricingLoadInFlight = true;
 			state.settingsPricingLoading = true;
+			state.settingsPricingStatus = "loading";
+			state.settingsPricingError = "";
 			renderSettingsPricingCatalog();
 			try {
-				const pricing = (await apiGet("/-/admin/model-pricing") || {}).pricing || {};
+				const data = await apiGet("/-/admin/model-pricing", { signal });
+				if (!_settingsPricingLoader.isCurrent(seq)) return;
+				const pricing = (data || {}).pricing || {};
 				state.data.pricingCatalog = Object.entries(pricing).filter(([, value]) => value && value.available).map(([name, value]) => ({
 					name,
 					input: value.input,
 					output: value.output,
 					cache_hit: value.cache_hit ?? value.cache_read_per_million
 				})).sort((a, b) => String(a.name).localeCompare(String(b.name)));
-			} catch (_err) {} finally {
-				state.settingsPricingLoading = false;
-				_settingsPricingLoadInFlight = false;
-				if (state.view === "settings") renderSettingsPricingCatalog();
+				state.settingsPricingStatus = "ready";
+				_settingsPricingLoader.succeed(seq);
+			} catch (err) {
+				if (!_settingsPricingLoader.fail(seq, err)) return;
+				state.settingsPricingStatus = "error";
+				state.settingsPricingError = errorMessageFrom(err);
+			} finally {
+				if (_settingsPricingLoader.isCurrent(seq)) {
+					state.settingsPricingLoading = false;
+					_settingsPricingLoadInFlight = false;
+					if (state.view === "settings") renderSettingsPricingCatalog();
+				}
 			}
 		}
 		function settingsPricingOverrides() {
@@ -10893,7 +11021,17 @@
 			const paginationTarget = el("settingsPricingPagination");
 			if (!target) return;
 			bindSettingsPricingPagination(paginationTarget);
-			if (state.settingsPricingLoading || state.data.pricingCatalog === null) {
+			if (state.settingsPricingLoading) {
+				updateDOM(target, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
+				updateDOM(paginationTarget, "");
+				return;
+			}
+			if (state.settingsPricingStatus === "error" && state.data.pricingCatalog === null) {
+				updateDOM(target, `<div class="notice danger pad">${escapeHtml(state.settingsPricingError || t("settings.pricing.catalog_empty"))}</div>`);
+				updateDOM(paginationTarget, "");
+				return;
+			}
+			if (state.data.pricingCatalog === null) {
 				updateDOM(target, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
 				updateDOM(paginationTarget, "");
 				return;
@@ -14352,6 +14490,8 @@
 			drawer.setAttribute("aria-hidden", "true");
 			state.providerDrawerName = "";
 			_lastDrawerRenderSignature = "";
+			_deferredDrawerRenderPending = false;
+			_lastRenderedDrawerCapStatus = "";
 			resetProviderActivityEventsCache("");
 			clearDirty("#providerDrawer");
 			clearDrawerReturn("providerDrawer");
@@ -14408,10 +14548,14 @@
 			if (!force && shouldPreserveContainer("#providerDrawer")) return;
 			const signature = providerDrawerRenderSignature(name);
 			if (!force && signature === _lastDrawerRenderSignature) return;
-			if (!force && drawer.matches(":hover")) {
+			const currentCapStatus = String(state.data?.status?.models?.providers?.[name]?.status || "");
+			if (!force && !(_lastRenderedDrawerCapStatus === "pending" && currentCapStatus !== "pending") && drawer.matches(":hover")) {
+				_deferredDrawerRenderPending = true;
 				_lastDrawerRenderSignature = "";
 				return;
 			}
+			_deferredDrawerRenderPending = false;
+			_lastRenderedDrawerCapStatus = currentCapStatus;
 			_lastDrawerRenderSignature = signature;
 			const view = providerViewModel(name);
 			const tabs = [
@@ -14726,6 +14870,7 @@
 				total: fmtInt(view.keyStats.total)
 			});
 			const keyTone = view.keyStats.usable === 0 ? "bad" : view.keyStats.usable < view.keyStats.total ? "warn" : "ok";
+			const emptyActivityText = _providerActivityEventsState.name === view.name && (_providerActivityEventsState.status === "ready" || _providerActivityEventsState.status === "error") ? t("prov.overview_activity_empty") : t("prov.overview_activity_loading");
 			return `
       <section class="provider-drawer-section provider-overview-workspace">
         <section class="provider-overview-readiness ${view.runtimeState.tone}" aria-label="${escapeHtml(t("prov.overview_readiness"))}">
@@ -14806,7 +14951,7 @@
           <div class="provider-overview-activity-pane" data-provider-activity-pane="calls" ${activityTab === "calls" ? "" : "hidden"}>
             <div class="provider-overview-callstrip">${providerSparkline(view.activity, view.name)}</div>
             <div class="provider-activity-list" data-provider-activity-list="${escapeHtml(view.name)}">
-              ${recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_loading"))}</div>`}
+              ${recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(emptyActivityText)}</div>`}
             </div>
             <div class="provider-overview-viewall">
               <button class="provider-row-link" type="button" data-goto-provider-requests="${escapeHtml(view.name)}">${escapeHtml(t("prov.overview_view_all"))}</button>
@@ -14825,55 +14970,104 @@
 		}
 		var _providerActivityEventsState = {
 			name: "",
+			status: "idle",
 			loading: false,
-			loaded: false
+			loaded: false,
+			seq: 0,
+			controller: null
 		};
+		function _syncProviderActivityDOM(name, activity) {
+			if (state.providerDrawerName !== name || state.providerDrawerTab !== "overview") return;
+			const lists = document.querySelectorAll("[data-provider-activity-list]");
+			const list = Array.from(lists).find((el) => el.getAttribute("data-provider-activity-list") === name);
+			if (list) {
+				const recent = (Array.isArray(activity?.events) ? activity.events : []).slice(-10).reverse();
+				updateDOM(list, recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_empty"))}</div>`);
+			}
+			const probeLists = document.querySelectorAll("[data-provider-probe-list]");
+			const probeList = Array.from(probeLists).find((el) => el.getAttribute("data-provider-probe-list") === name);
+			if (probeList) {
+				const probes = Array.isArray(activity?.probeEvents) ? activity.probeEvents : [];
+				const visibleProbes = probes.slice(0, 10);
+				updateDOM(probeList, visibleProbes.length ? visibleProbes.map(providerProbeRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_probe_empty"))}</div>`);
+				const badge = document.querySelector("[data-provider-probe-count]");
+				if (badge) badge.textContent = fmtInt(probes.length);
+				const hasFailed = visibleProbes.some((probe) => probeTone(probe) === "bad");
+				const probeTab = document.querySelector("[data-provider-activity-tab=\"probes\"]");
+				if (probeTab) probeTab.classList.toggle("is-alert", hasFailed);
+				if (hasFailed && !state.providerOverviewActivityTab) switchProviderActivityPane(probeList.closest(".provider-overview-activity-card"), "probes");
+			}
+		}
 		async function loadProviderActivityEvents(name) {
 			if (!name) return;
-			if (_providerActivityEventsState.loading) return;
+			if (_providerActivityEventsState.loading && _providerActivityEventsState.name === name) return;
 			if (_providerActivityEventsState.name === name && _providerActivityEventsState.loaded) {
 				const cached = (state.data.providerActivity || {})[name];
-				if (cached && Array.isArray(cached.events)) return;
+				if (cached && Array.isArray(cached.events)) {
+					_syncProviderActivityDOM(name, cached);
+					return;
+				}
+				if (_providerActivityEventsState.status === "error") {
+					_syncProviderActivityDOM(name, cached || {
+						events: [],
+						probeEvents: []
+					});
+					return;
+				}
 				_providerActivityEventsState.loaded = false;
+				_providerActivityEventsState.status = "idle";
 			}
+			if (_providerActivityEventsState.controller) try {
+				_providerActivityEventsState.controller.abort();
+			} catch (_err) {}
+			const controller = typeof AbortController === "function" ? new AbortController() : null;
+			const seq = _providerActivityEventsState.seq + 1;
+			_providerActivityEventsState.seq = seq;
+			_providerActivityEventsState.controller = controller;
 			_providerActivityEventsState.name = name;
+			_providerActivityEventsState.status = "loading";
 			_providerActivityEventsState.loading = true;
 			try {
-				const resp = await apiGet(`/-/admin/provider-activity/${encodeURIComponent(name)}?limit=10`);
+				const resp = await apiGet(`/-/admin/provider-activity/${encodeURIComponent(name)}?limit=10`, { signal: controller ? controller.signal : void 0 });
+				if (seq !== _providerActivityEventsState.seq) return;
 				const activity = resp && resp.activity || null;
-				const aggregate = (state.data.providerActivity || {})[name] || {};
-				if (activity) state.data.providerActivity[name] = {
-					...aggregate,
-					...activity
+				const activityMap = state.data.providerActivity || (state.data.providerActivity = {});
+				const merged = {
+					...activityMap[name] || {},
+					...activity || {},
+					events: Array.isArray(activity?.events) ? activity.events : [],
+					probeEvents: Array.isArray(activity?.probeEvents) ? activity.probeEvents : []
 				};
+				activityMap[name] = merged;
+				_providerActivityEventsState.status = "ready";
 				_providerActivityEventsState.loaded = true;
-				if (state.providerDrawerName !== name || state.providerDrawerTab !== "overview") return;
-				const lists = document.querySelectorAll("[data-provider-activity-list]");
-				const list = Array.from(lists).find((el) => el.getAttribute("data-provider-activity-list") === name);
-				if (list) {
-					const recent = (Array.isArray(activity?.events) ? activity.events : []).slice(-10).reverse();
-					list.innerHTML = recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_empty"))}</div>`;
+				_syncProviderActivityDOM(name, merged);
+			} catch (err) {
+				if (seq !== _providerActivityEventsState.seq) return;
+				if (err && err.name === "AbortError") return;
+				_providerActivityEventsState.status = "error";
+				_providerActivityEventsState.loaded = true;
+				_syncProviderActivityDOM(name, (state.data.providerActivity || {})[name] || {
+					events: [],
+					probeEvents: []
+				});
+			} finally {
+				if (seq === _providerActivityEventsState.seq) {
+					_providerActivityEventsState.loading = false;
+					_providerActivityEventsState.controller = null;
 				}
-				const probeLists = document.querySelectorAll("[data-provider-probe-list]");
-				const probeList = Array.from(probeLists).find((el) => el.getAttribute("data-provider-probe-list") === name);
-				if (probeList) {
-					const probes = Array.isArray(activity?.probeEvents) ? activity.probeEvents : [];
-					const visibleProbes = probes.slice(0, 10);
-					probeList.innerHTML = visibleProbes.length ? visibleProbes.map(providerProbeRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_probe_empty"))}</div>`;
-					const badge = document.querySelector("[data-provider-probe-count]");
-					if (badge) badge.textContent = fmtInt(probes.length);
-					const hasFailed = visibleProbes.some((probe) => probeTone(probe) === "bad");
-					const probeTab = document.querySelector("[data-provider-activity-tab=\"probes\"]");
-					if (probeTab) probeTab.classList.toggle("is-alert", hasFailed);
-					if (hasFailed && !state.providerOverviewActivityTab) switchProviderActivityPane(probeList.closest(".provider-overview-activity-card"), "probes");
-				}
-			} catch (_err) {} finally {
-				_providerActivityEventsState.loading = false;
 			}
 		}
 		function resetProviderActivityEventsCache(name) {
 			if (_providerActivityEventsState.name !== name) {
+				if (_providerActivityEventsState.controller) try {
+					_providerActivityEventsState.controller.abort();
+				} catch (_err) {}
+				_providerActivityEventsState.controller = null;
+				_providerActivityEventsState.seq += 1;
 				_providerActivityEventsState.name = name || "";
+				_providerActivityEventsState.status = "idle";
+				_providerActivityEventsState.loading = false;
 				_providerActivityEventsState.loaded = false;
 			}
 		}
@@ -15969,6 +16163,7 @@
 							preserveNotice: true,
 							staticData: true
 						});
+						_maybeScheduleCapabilityFollowUp();
 						renderProviderDrawer({ force: true });
 					} catch (err) {
 						setNotice(t("notice.model_refresh_failed", { error: err.message }), "bad");
@@ -17741,9 +17936,11 @@
 				renderProviderModelMap(config);
 				renderConfigProviders(config);
 				renderAuditTrail();
-				_lastRenderedConfigObject = config;
-				_lastRenderedConfigLocale = locale;
-				state.forceConfigRender = false;
+				if (!(!state.forceConfigRender && shouldPreserveContainer("#configProviders") || !state.forceModelRoutesRender && shouldPreserveContainer("#modelRoutesPanel") || shouldPreserveContainer("#globalProxyForm"))) {
+					_lastRenderedConfigObject = config;
+					_lastRenderedConfigLocale = locale;
+					state.forceConfigRender = false;
+				}
 			}
 			if (overlayChanged) {
 				renderOverlaySafety(config);
@@ -17773,7 +17970,8 @@
 			if (!target) return;
 			const data = state.data.conversionDiagnostics;
 			if (!data) {
-				updateDOM(target, `<span class="conversion-diagnostics-empty">${iconSvg("rotate")}<span>${escapeHtml(t("model_usage.loading"))}</span></span>`);
+				const emptyMsg = state.staticDataState === "loading" ? t("model_usage.loading") : t("cfg.diagnostics_empty");
+				updateDOM(target, `<span class="conversion-diagnostics-empty">${iconSvg(state.staticDataState === "loading" ? "rotate" : "alert")}<span>${escapeHtml(emptyMsg)}</span></span>`);
 				renderConversionDiagRecords();
 				return;
 			}
@@ -17825,17 +18023,23 @@
 			updateDOM(target, `<div class="conversion-diag-records-head">${escapeHtml(t("cfg.diagnostics_recent"))}</div>${rows}`);
 		}
 		async function loadModelUsage({ force = false } = {}) {
-			if (state.configTab !== "models" || state.modelUsageLoading) return;
+			if (state.configTab !== "models") return;
+			if (!force && state.modelUsageLoading) return;
 			if (state.data.modelUsage && !force) {
+				state.modelUsageStatus = "ready";
 				renderModelUsage();
 				return;
 			}
+			const { seq, signal } = _modelUsageLoader.start();
 			state.modelUsageLoading = true;
+			state.modelUsageStatus = "loading";
+			state.modelUsageError = "";
 			const tableTarget = el("modelUsageTable");
 			tableTarget?.setAttribute("aria-busy", "true");
 			el("usageStatisticsRefresh")?.classList.toggle("is-loading", true);
 			if (!state.data.modelUsage) updateDOM(tableTarget, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
 			await ensureUsageStatisticsDimensions();
+			if (!_modelUsageLoader.isCurrent(seq)) return;
 			const params = modelUsageParams();
 			params.set("query", state.modelUsageQuery || "");
 			params.set("sort", state.modelUsageSort || "calls");
@@ -17843,14 +18047,23 @@
 			params.set("limit", String(10));
 			params.set("offset", String(Math.max(0, Number(state.modelUsagePage || 0)) * 10));
 			try {
-				state.data.modelUsage = await apiGet(`/-/admin/models/usage?${params.toString()}`);
+				const payload = await apiGet(`/-/admin/models/usage?${params.toString()}`, { signal });
+				if (!_modelUsageLoader.isCurrent(seq)) return;
+				state.data.modelUsage = payload;
+				state.modelUsageStatus = "ready";
+				_modelUsageLoader.succeed(seq);
 				renderModelUsage();
 			} catch (err) {
+				if (!_modelUsageLoader.fail(seq, err)) return;
+				state.modelUsageStatus = "error";
+				state.modelUsageError = errorMessageFrom(err);
 				updateDOM(el("modelUsageTable"), `<div class="notice danger pad">${escapeHtml(t("model_usage.failed", { error: err.message }))}</div>`);
 			} finally {
-				state.modelUsageLoading = false;
-				tableTarget?.setAttribute("aria-busy", "false");
-				el("usageStatisticsRefresh")?.classList.toggle("is-loading", false);
+				if (_modelUsageLoader.isCurrent(seq)) {
+					state.modelUsageLoading = false;
+					tableTarget?.setAttribute("aria-busy", "false");
+					el("usageStatisticsRefresh")?.classList.toggle("is-loading", false);
+				}
 			}
 		}
 		function tokenCompositionBar(usageValue, label = "") {
@@ -18017,11 +18230,15 @@
 			updateDOM(body, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
 			drawer.classList.add("is-open");
 			drawer.setAttribute("aria-hidden", "false");
+			const { seq, signal } = _usageModelDrawerLoader.start();
 			try {
-				const detail = await apiGet(`/-/admin/models/usage/${encodeURIComponent(modelName)}?${modelUsageParams().toString()}`);
+				const detail = await apiGet(`/-/admin/models/usage/${encodeURIComponent(modelName)}?${modelUsageParams().toString()}`, { signal });
+				if (!_usageModelDrawerLoader.isCurrent(seq)) return;
+				_usageModelDrawerLoader.succeed(seq);
 				state.data.modelUsageDetail = detail;
 				renderUsageModelDrawer(detail);
 			} catch (err) {
+				if (!_usageModelDrawerLoader.fail(seq, err)) return;
 				updateDOM(body, `<div class="notice danger pad">${escapeHtml(t("model_usage.failed", { error: err.message }))}</div>`);
 			}
 		}
@@ -19000,12 +19217,16 @@
 					if (!confirmOptimisticConfigMutation(mutation, result.config, { render: false })) return false;
 				} else if (mutation) rejectOptimisticConfigMutation(mutation, { drawer: optimistic?.drawer !== false });
 				clearAllDirty();
-				if (!applyMutationResult(result, { skipConfig: Boolean(mutation && result?.config !== void 0) })) {
+				if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
+				if (!applyMutationResult(result, {
+					drawer: Boolean(state.providerDrawerName),
+					skipConfig: Boolean(mutation && result?.config !== void 0)
+				})) {
 					state.forceConfigRender = true;
 					state.forceModelRoutesRender = true;
-					renderAll();
+					renderAll({ force: true });
+					if (state.providerDrawerName) renderProviderDrawer({ force: true });
 				}
-				if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
 				setNotice(t("notice.saved"), "ok", { key: "mutation:config" });
 				scheduleBackgroundRefresh({
 					quiet: true,
@@ -19023,6 +19244,8 @@
 			} finally {
 				mutationScope.finish();
 				finishBusy();
+				clearDirty("#providerDrawer");
+				clearDirty("#providersTable");
 			}
 		}
 		var _currentRequestDetail = null;
@@ -19049,11 +19272,15 @@
 			drawer.setAttribute("aria-hidden", "false");
 			el("drawerSubtitle").textContent = requestId;
 			updateDOM(el("drawerBody"), `<div class="empty">${escapeHtml(t("req.detail_loading"))}</div>`);
+			const { seq, signal } = _requestDetailLoader.start();
 			try {
-				const detail = await apiGet(`/-/admin/requests/${encodeURIComponent(requestId)}`);
+				const detail = await apiGet(`/-/admin/requests/${encodeURIComponent(requestId)}`, { signal });
+				if (!_requestDetailLoader.isCurrent(seq)) return;
+				_requestDetailLoader.succeed(seq);
 				_currentRequestDetail = detail && typeof detail === "object" ? detail : null;
 				renderDrawer(detail);
 			} catch (err) {
+				if (!_requestDetailLoader.fail(seq, err)) return;
 				_currentRequestDetail = null;
 				updateDOM(el("drawerBody"), `<div class="notice">${escapeHtml(t("req.detail_failed", { error: err.message }))}</div>`);
 			}
@@ -19903,6 +20130,16 @@
 			document.addEventListener("input", _markContainerDirty, true);
 			document.addEventListener("change", _markContainerDirty, true);
 			document.addEventListener("submit", _clearContainerDirtyOnSubmit, true);
+			document.querySelectorAll(".drawer, .mobile-settings-drawer").forEach((drawerEl) => {
+				drawerEl.addEventListener("mouseleave", () => {
+					if (!_deferredRenderAllPending && !_deferredDrawerRenderPending) return;
+					requestAnimationFrame(() => {
+						if (pointerOverOpenDrawer()) return;
+						if (_deferredRenderAllPending) renderAll();
+						else if (_deferredDrawerRenderPending) renderProviderDrawer();
+					});
+				});
+			});
 			bindSettingsTabs();
 			window.addEventListener("hashchange", () => {
 				const hashView = String(window.location.hash || "").replace(/^#/, "");
@@ -20716,8 +20953,11 @@
     `);
 			drawer.classList.add("is-open");
 			drawer.setAttribute("aria-hidden", "false");
+			const { seq, signal } = _modelDrawerLoader.start();
 			try {
-				const result = await apiGet(`/-/admin/model-summary/${encodeURIComponent(modelName)}`);
+				const result = await apiGet(`/-/admin/model-summary/${encodeURIComponent(modelName)}`, { signal });
+				if (!_modelDrawerLoader.isCurrent(seq)) return;
+				_modelDrawerLoader.succeed(seq);
 				if (result.error) {
 					const sugRaw = result.suggestion;
 					const sugSlug = sugRaw && typeof sugRaw === "object" ? sugRaw.slug || "" : sugRaw || "";
@@ -20816,6 +21056,7 @@
         `);
 				}
 			} catch (err) {
+				if (!_modelDrawerLoader.fail(seq, err)) return;
 				updateDOM(body, `
         <div class="notice danger pad" style="margin: 15px);">
           <strong>Fetch Failed</strong>

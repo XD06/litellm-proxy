@@ -118,6 +118,63 @@ import {
   let _lastRenderedOverlayObject = null;
   let _lastRenderedModelUsageObject = null;
   let _lastRenderedUsageStatisticsObject = null;
+  let _deferredRenderAllPending = false;
+  let _deferredDrawerRenderPending = false;
+  let _lastRenderedDrawerCapStatus = "";
+
+  // Shared async resource loader primitive: enforces monotonic sequence IDs,
+  // AbortController cancellation for superseded fetches, and explicit
+  // idle/loading/ready/error status tracking across drawers & on-demand panels.
+  function createResourceLoader({ initialStatus = "idle" } = {}) {
+    return {
+      status: initialStatus,
+      seq: 0,
+      controller: null,
+      error: "",
+      start() {
+        if (this.controller) {
+          try { this.controller.abort(); } catch (_err) {}
+        }
+        this.controller = typeof AbortController === "function" ? new AbortController() : null;
+        this.seq += 1;
+        this.status = "loading";
+        this.error = "";
+        return { seq: this.seq, signal: this.controller ? this.controller.signal : undefined };
+      },
+      isCurrent(seq) {
+        return seq === this.seq;
+      },
+      succeed(seq) {
+        if (seq !== this.seq) return false;
+        this.status = "ready";
+        this.error = "";
+        this.controller = null;
+        return true;
+      },
+      fail(seq, err) {
+        if (seq !== this.seq) return false;
+        if (err && err.name === "AbortError") return false;
+        this.status = "error";
+        this.error = errorMessageFrom(err);
+        this.controller = null;
+        return true;
+      },
+      reset() {
+        if (this.controller) {
+          try { this.controller.abort(); } catch (_err) {}
+        }
+        this.controller = null;
+        this.seq += 1;
+        this.status = "idle";
+        this.error = "";
+      },
+    };
+  }
+
+  function errorMessageFrom(err) {
+    if (!err) return "";
+    return String(err.message || err);
+  }
   let _lastRenderedConversionDiagnosticsObject = null;
   let _lastRenderedConfigLocale = "";
   const _renderedHtmlByTarget = new WeakMap();
@@ -169,7 +226,15 @@ import {
   function applyStatusPayload(status) {
     const existingModels = state.data.status?.models;
     state.data.status = status && typeof status === "object" ? status : {};
-    if (existingModels && !state.data.status.models) state.data.status.models = existingModels;
+    if (
+      existingModels
+      && (
+        !state.data.status.models
+        || !shouldAcceptModelCapabilitySnapshot(existingModels, state.data.status.models)
+      )
+    ) {
+      state.data.status.models = existingModels;
+    }
     return state.data.status;
   }
 
@@ -325,6 +390,10 @@ import {
     } finally {
       mutationScope.finish();
       finishBusy();
+      // Optimistic toggle actions should not leave their host container marked
+      // dirty in _dirtyContainers and stall subsequent capability/status updates.
+      clearDirty("#providerDrawer");
+      clearDirty("#providersTable");
     }
   }
 
@@ -751,20 +820,22 @@ import {
   }
 
   function interactiveElementHasFocus(root) {
-    // Returns true when the user is actively interacting with a form control,
-    // so auto-refresh should skip re-rendering to avoid stealing focus or
-    // discarding in-progress input. Plain hover/scroll (no focus on a control)
-    // does NOT count, allowing data updates to render normally.
+    // Returns true ONLY when the user is actively interacting with an editable
+    // form control, so auto-refresh skips re-rendering to preserve in-progress
+    // typing without letting focused buttons/tabs/switches freeze loading UI.
     const active = document.activeElement;
     if (!active) return false;
     if (root && !(active.closest && active.closest(root))) return false;
     if (active.matches?.("[data-refresh-safe-control]")) return false;
     const tag = (active.tagName || "").toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (tag === "textarea" || tag === "select") return true;
+    if (tag === "input") {
+      const inputType = String(active.type || "text").toLowerCase();
+      return !["button", "submit", "reset", "checkbox", "radio", "search"].includes(inputType);
+    }
     // contentEditable elements also count as in-progress input.
     if (active.isContentEditable) return true;
-    if (!root) return false;
-    return Boolean(active.closest && active.closest(root));
+    return false;
   }
 
   // ── Dirty form tracking ────────────────────────────────────────────
@@ -791,9 +862,9 @@ import {
     if (!target) return;
     const tag = (target.tagName || "").toLowerCase();
     if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
-    // Skip search/filter/checkbox inputs — they control local view state,
-    // not server-side configuration.
-    if (target.type === "search" || target.type === "button" || target.type === "submit") return;
+    // Skip search/filter/button/checkbox/radio inputs — they either control
+    // local view state or immediately fire an instant PATCH toggle.
+    if (["search", "button", "submit", "reset", "checkbox", "radio"].includes(target.type)) return;
     if (target.matches?.("[data-refresh-safe-control]")) return;
     for (const sel of _trackedFormSelectors) {
       if (target.closest(sel)) {
@@ -1655,6 +1726,12 @@ import {
       if (canRenderConfigViews && (["providers", "policy", "config"].includes(state.view) || state.providerDrawerName)) {
         renderAll();
         if (state.providerDrawerName) renderProviderDrawer({ force: true });
+      } else if (
+        state.providerDrawerName
+        && (result.models !== undefined || result.status !== undefined)
+        && !shouldPreserveContainer("#providerDrawer")
+      ) {
+        renderProviderDrawer();
       }
       if (!preserveNotice) setNotice("");
       setConnection(true, `Updated ${new Date().toLocaleTimeString()}`);
@@ -1683,6 +1760,27 @@ import {
   const RUNTIME_VIEW_REFRESH_MS = 15000;
   const _lastRuntimeViewRefreshAt = { overview: 0, requests: 0 };
 
+  function mergeProviderActivitySnapshot(incomingActivity) {
+    const incoming = incomingActivity?.providers || incomingActivity || {};
+    const prev = state.data.providerActivity || {};
+    const drawerName = state.providerDrawerName;
+    if (!drawerName || !prev[drawerName]) return incoming;
+    const prevEntry = prev[drawerName];
+    const nextEntry = incoming[drawerName];
+    if (!nextEntry || typeof nextEntry !== "object") return incoming;
+    const mergedEntry = { ...nextEntry };
+    if (!Array.isArray(nextEntry.events) && Array.isArray(prevEntry.events)) {
+      mergedEntry.events = prevEntry.events;
+    }
+    if (Array.isArray(prevEntry.probeEvents)) {
+      const incomingProbes = Array.isArray(nextEntry.probeEvents) ? nextEntry.probeEvents : [];
+      if (prevEntry.probeEvents.length > incomingProbes.length) {
+        mergedEntry.probeEvents = prevEntry.probeEvents;
+      }
+    }
+    return { ...incoming, [drawerName]: mergedEntry };
+  }
+
   function applyRuntimeCore(result) {
     const signature = runtimeSignature({
       metrics: result.metrics,
@@ -1694,8 +1792,7 @@ import {
     _lastRuntimeCoreSignature = signature;
     if (result.metrics !== undefined) state.data.metrics = result.metrics;
     if (result.providerActivity !== undefined) {
-      const activity = result.providerActivity || {};
-      state.data.providerActivity = activity.providers || activity || {};
+      state.data.providerActivity = mergeProviderActivitySnapshot(result.providerActivity);
     }
     if (result.healthScores !== undefined) state.data.healthScores = result.healthScores;
     if (result.routerSnapshot?.providers) {
@@ -1922,8 +2019,7 @@ import {
         _lastMetricsFullAt = Date.now();
       }
       if (result.providerActivity !== undefined) {
-        const pa = result.providerActivity || {};
-        state.data.providerActivity = pa.providers || pa || {};
+        state.data.providerActivity = mergeProviderActivitySnapshot(result.providerActivity);
       }
       if (result.healthScores !== undefined) state.data.healthScores = result.healthScores;
       if (result.timeseries !== undefined) state.data.timeseries = result.timeseries;
@@ -2069,6 +2165,8 @@ import {
         state.forceModelCapsRender = true;
         renderModelCapabilities();
         renderProviderDrawer();
+      } else if (changed && state.providerDrawerName) {
+        renderProviderDrawer();
       }
       _maybeScheduleCapabilityFollowUp();
       return true;
@@ -2202,7 +2300,11 @@ import {
   }
 
   function renderAll({ force = false } = {}) {
-    if (!force && pointerOverOpenDrawer()) return;
+    if (!force && pointerOverOpenDrawer()) {
+      _deferredRenderAllPending = true;
+      return;
+    }
+    _deferredRenderAllPending = false;
     const __t0 = performance.now();
     renderTimeRangeControl();
     const view = state.view || "overview";
@@ -2340,6 +2442,13 @@ import {
 
   // ---- Settings view: client keys / model pricing / system operations ----
 
+  const _clientKeysLoader = createResourceLoader();
+  const _settingsPricingLoader = createResourceLoader();
+  const _modelUsageLoader = createResourceLoader();
+  const _requestDetailLoader = createResourceLoader();
+  const _modelDrawerLoader = createResourceLoader();
+  const _usageModelDrawerLoader = createResourceLoader();
+
   const SETTINGS_TABS = new Set(["keys", "pricing", "ops"]);
   let _settingsPricingLoadInFlight = false;
   let _clientKeysLoadInFlight = false;
@@ -2446,35 +2555,40 @@ import {
   let _clientKeysLoadedAt = 0;
   let _clientKeysLoadPromise = null;
 
-  async function loadClientKeys() {
-    // Retry until a successful load: the first attempt often runs during the
-    // auth-checking phase (before the admin key is restored) and fails with
-    // 401/403 — that must not latch a permanent pending state.
-    // After a successful load, re-fetch on a staleness budget instead of
-    // caching the first snapshot forever (that pinned the quota display at
-    // its creation-time zeros even while the key was being used).
-    if (_clientKeysLoadInFlight) return _clientKeysLoadPromise || Promise.resolve();
+  async function loadClientKeys({ force = false } = {}) {
+    if (!force && _clientKeysLoadInFlight) return _clientKeysLoadPromise || Promise.resolve();
     if (
-      state.clientKeysAvailable === true
+      !force
+      && state.clientKeysAvailable === true
       && Date.now() - _clientKeysLoadedAt < CLIENT_KEYS_REFRESH_MS
     ) return Promise.resolve();
+    const { seq, signal } = _clientKeysLoader.start();
     _clientKeysLoadInFlight = true;
-    _clientKeysLoadPromise = (async () => {
+    state.clientKeysStatus = "loading";
+    const promise = (async () => {
       try {
-        const data = await apiGet("/-/admin/client-keys");
+        const data = await apiGet("/-/admin/client-keys", { signal });
+        if (!_clientKeysLoader.isCurrent(seq)) return;
         state.data.clientKeys = Array.isArray(data?.keys) ? data.keys : [];
         state.clientKeysAvailable = true;
+        state.clientKeysStatus = "ready";
         _clientKeysLoadedAt = Date.now();
+        _clientKeysLoader.succeed(seq);
       } catch (err) {
+        if (!_clientKeysLoader.fail(seq, err)) return;
         state.data.clientKeys = [];
         state.clientKeysAvailable = false;
+        state.clientKeysStatus = "error";
         setNotice(`client-keys load failed: ${err && err.message ? err.message : err}`, "bad", { key: "settings:keys-load", sticky: true });
       } finally {
-        _clientKeysLoadInFlight = false;
-        if (state.view === "settings") renderSettingsKeys();
+        if (_clientKeysLoader.isCurrent(seq)) {
+          _clientKeysLoadInFlight = false;
+          if (state.view === "settings") renderSettingsKeys();
+        }
       }
     })();
-    return _clientKeysLoadPromise;
+    _clientKeysLoadPromise = promise;
+    return promise;
   }
 
   /**
@@ -2484,16 +2598,17 @@ import {
    * or a fire-and-forget load already in flight.
    */
   async function ensureClientKeysFresh() {
-    if (_clientKeysLoadInFlight) await loadClientKeys();
     _clientKeysLoadedAt = 0;
-    await loadClientKeys();
+    await loadClientKeys({ force: true });
     return Array.isArray(state.data.clientKeys) ? state.data.clientKeys : [];
   }
 
   async function refreshClientKeys() {
+    _clientKeysLoadedAt = 0;
     state.data.clientKeys = null;
     state.clientKeysAvailable = null;
-    loadClientKeys();
+    state.clientKeysStatus = "idle";
+    return loadClientKeys({ force: true });
   }
 
   function renderSettingsKeys() {
@@ -2758,14 +2873,22 @@ import {
     });
   }
 
-  async function loadSettingsPricingCatalog() {
-    if (_settingsPricingLoadInFlight) return;
-    if (state.data.pricingCatalog) { renderSettingsPricingCatalog(); return; }
+  async function loadSettingsPricingCatalog({ force = false } = {}) {
+    if (!force && _settingsPricingLoadInFlight) return;
+    if (!force && state.data.pricingCatalog) {
+      state.settingsPricingStatus = "ready";
+      renderSettingsPricingCatalog();
+      return;
+    }
+    const { seq, signal } = _settingsPricingLoader.start();
     _settingsPricingLoadInFlight = true;
     state.settingsPricingLoading = true;
+    state.settingsPricingStatus = "loading";
+    state.settingsPricingError = "";
     renderSettingsPricingCatalog();
     try {
-      const data = await apiGet("/-/admin/model-pricing");
+      const data = await apiGet("/-/admin/model-pricing", { signal });
+      if (!_settingsPricingLoader.isCurrent(seq)) return;
       const pricing = (data || {}).pricing || {};
       state.data.pricingCatalog = Object.entries(pricing)
         .filter(([, value]) => value && value.available)
@@ -2776,13 +2899,18 @@ import {
           cache_hit: value.cache_hit ?? value.cache_read_per_million,
         }))
         .sort((a, b) => String(a.name).localeCompare(String(b.name)));
-    } catch (_err) {
-      // Keep catalog null on failure (e.g. pre-auth 401) so the next open of
-      // the pricing tab retries instead of latching an empty list forever.
+      state.settingsPricingStatus = "ready";
+      _settingsPricingLoader.succeed(seq);
+    } catch (err) {
+      if (!_settingsPricingLoader.fail(seq, err)) return;
+      state.settingsPricingStatus = "error";
+      state.settingsPricingError = errorMessageFrom(err);
     } finally {
-      state.settingsPricingLoading = false;
-      _settingsPricingLoadInFlight = false;
-      if (state.view === "settings") renderSettingsPricingCatalog();
+      if (_settingsPricingLoader.isCurrent(seq)) {
+        state.settingsPricingLoading = false;
+        _settingsPricingLoadInFlight = false;
+        if (state.view === "settings") renderSettingsPricingCatalog();
+      }
     }
   }
 
@@ -2890,7 +3018,17 @@ import {
     const paginationTarget = el("settingsPricingPagination");
     if (!target) return;
     bindSettingsPricingPagination(paginationTarget);
-    if (state.settingsPricingLoading || state.data.pricingCatalog === null) {
+    if (state.settingsPricingLoading) {
+      updateDOM(target, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
+      updateDOM(paginationTarget, "");
+      return;
+    }
+    if (state.settingsPricingStatus === "error" && state.data.pricingCatalog === null) {
+      updateDOM(target, `<div class="notice danger pad">${escapeHtml(state.settingsPricingError || t("settings.pricing.catalog_empty"))}</div>`);
+      updateDOM(paginationTarget, "");
+      return;
+    }
+    if (state.data.pricingCatalog === null) {
       updateDOM(target, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
       updateDOM(paginationTarget, "");
       return;
@@ -6893,6 +7031,8 @@ import {
     drawer.setAttribute("aria-hidden", "true");
     state.providerDrawerName = "";
     _lastDrawerRenderSignature = "";
+    _deferredDrawerRenderPending = false;
+    _lastRenderedDrawerCapStatus = "";
     resetProviderActivityEventsCache("");
     clearDirty("#providerDrawer");
     clearDrawerReturn("providerDrawer");
@@ -6939,22 +7079,27 @@ import {
     const body = el("providerDrawerBody");
     const name = state.providerDrawerName;
     if (!drawer || !body || !name || !drawer.classList.contains("is-open")) return;
-    // Skip while the user is interacting with any control inside the drawer
-    // (forms, tab buttons, refresh buttons) to preserve focus and in-progress
-    // input during auto-refresh.
+    // Skip while the user is interacting with an editable form control inside
+    // the drawer to preserve focus and in-progress typing during auto-refresh.
     if (!force && shouldPreserveContainer("#providerDrawer")) return;
     const signature = providerDrawerRenderSignature(name);
     // Skip the whole viewmodel + markup + morphdom chain when nothing this
     // drawer displays has changed since the last render.
     if (!force && signature === _lastDrawerRenderSignature) return;
-    // Defer while the pointer rests over the drawer: the user is aiming at
-    // controls (e.g. the close button) and a re-render would freeze hover and
-    // click hit-testing for its full duration. Dropping the cached signature
-    // forces a fresh render on the next poll after the pointer leaves.
-    if (!force && drawer.matches(":hover")) {
+    const currentCapStatus = String(state.data?.status?.models?.providers?.[name]?.status || "");
+    // If model discovery just transitioned out of "pending" while the user
+    // was staring at the spinner, paint the resolved catalog immediately even
+    // when the cursor is hovering over the drawer.
+    const leavingPendingCap = _lastRenderedDrawerCapStatus === "pending" && currentCapStatus !== "pending";
+    // Defer while the pointer rests over the drawer: track _deferredDrawerRenderPending
+    // so mouseleave flushes the skipped update immediately instead of losing it.
+    if (!force && !leavingPendingCap && drawer.matches(":hover")) {
+      _deferredDrawerRenderPending = true;
       _lastDrawerRenderSignature = "";
       return;
     }
+    _deferredDrawerRenderPending = false;
+    _lastRenderedDrawerCapStatus = currentCapStatus;
     _lastDrawerRenderSignature = signature;
     const view = providerViewModel(name);
     const tabs = ["overview", "keys", "models", "routing", "config"];
@@ -7351,6 +7496,11 @@ import {
         ? t("prov.overview_keys_all_usable")
         : t("prov.overview_usable_keys", { usable: fmtInt(view.keyStats.usable), total: fmtInt(view.keyStats.total) });
     const keyTone = view.keyStats.usable === 0 ? "bad" : view.keyStats.usable < view.keyStats.total ? "warn" : "ok";
+    const activitySettled = _providerActivityEventsState.name === view.name
+      && (_providerActivityEventsState.status === "ready" || _providerActivityEventsState.status === "error");
+    const emptyActivityText = activitySettled
+      ? t("prov.overview_activity_empty")
+      : t("prov.overview_activity_loading");
     return `
       <section class="provider-drawer-section provider-overview-workspace">
         <section class="provider-overview-readiness ${view.runtimeState.tone}" aria-label="${escapeHtml(t("prov.overview_readiness"))}">
@@ -7421,7 +7571,7 @@ import {
           <div class="provider-overview-activity-pane" data-provider-activity-pane="calls" ${activityTab === "calls" ? "" : "hidden"}>
             <div class="provider-overview-callstrip">${providerSparkline(view.activity, view.name)}</div>
             <div class="provider-activity-list" data-provider-activity-list="${escapeHtml(view.name)}">
-              ${recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_loading"))}</div>`}
+              ${recent.length ? recent.map(providerActivityRow).join("") : `<div class="empty pad-slim">${escapeHtml(emptyActivityText)}</div>`}
             </div>
             <div class="provider-overview-viewall">
               <button class="provider-row-link" type="button" data-goto-provider-requests="${escapeHtml(view.name)}">${escapeHtml(t("prov.overview_view_all"))}</button>
@@ -7450,71 +7600,120 @@ import {
   // renderAll/renderProviderDrawer calls skip the network. The cache is cleared
   // when the drawer provider changes or when the aggregate refresh overwrites
   // the entry, so stale events do not survive a real data change.
-  const _providerActivityEventsState = { name: "", loading: false, loaded: false };
+  const _providerActivityEventsState = {
+    name: "",
+    status: "idle",
+    loading: false,
+    loaded: false,
+    seq: 0,
+    controller: null,
+  };
+  function _syncProviderActivityDOM(name, activity) {
+    if (state.providerDrawerName !== name || state.providerDrawerTab !== "overview") return;
+    const lists = document.querySelectorAll("[data-provider-activity-list]");
+    const list = Array.from(lists).find((el) => el.getAttribute("data-provider-activity-list") === name);
+    if (list) {
+      const events = Array.isArray(activity?.events) ? activity.events : [];
+      const recent = events.slice(-10).reverse();
+      updateDOM(
+        list,
+        recent.length
+          ? recent.map(providerActivityRow).join("")
+          : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_empty"))}</div>`,
+      );
+    }
+    const probeLists = document.querySelectorAll("[data-provider-probe-list]");
+    const probeList = Array.from(probeLists).find((el) => el.getAttribute("data-provider-probe-list") === name);
+    if (probeList) {
+      const probes = Array.isArray(activity?.probeEvents) ? activity.probeEvents : [];
+      const visibleProbes = probes.slice(0, 10);
+      updateDOM(
+        probeList,
+        visibleProbes.length
+          ? visibleProbes.map(providerProbeRow).join("")
+          : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_probe_empty"))}</div>`,
+      );
+      const badge = document.querySelector("[data-provider-probe-count]");
+      if (badge) badge.textContent = fmtInt(probes.length);
+      const hasFailed = visibleProbes.some((probe) => probeTone(probe) === "bad");
+      const probeTab = document.querySelector('[data-provider-activity-tab="probes"]');
+      if (probeTab) probeTab.classList.toggle("is-alert", hasFailed);
+      if (hasFailed && !state.providerOverviewActivityTab) {
+        switchProviderActivityPane(probeList.closest(".provider-overview-activity-card"), "probes");
+      }
+    }
+  }
   async function loadProviderActivityEvents(name) {
     if (!name) return;
-    if (_providerActivityEventsState.loading) return;
+    if (_providerActivityEventsState.loading && _providerActivityEventsState.name === name) return;
     if (_providerActivityEventsState.name === name && _providerActivityEventsState.loaded) {
-      // The lightweight poll can overwrite the enriched aggregate (it carries
-      // no per-event rows); in that case fetch the event list again instead of
-      // trusting a cache entry the poll just clobbered.
       const cached = (state.data.providerActivity || {})[name];
-      if (cached && Array.isArray(cached.events)) return;
+      if (cached && Array.isArray(cached.events)) {
+        _syncProviderActivityDOM(name, cached);
+        return;
+      }
+      if (_providerActivityEventsState.status === "error") {
+        _syncProviderActivityDOM(name, cached || { events: [], probeEvents: [] });
+        return;
+      }
       _providerActivityEventsState.loaded = false;
+      _providerActivityEventsState.status = "idle";
     }
+    if (_providerActivityEventsState.controller) {
+      try { _providerActivityEventsState.controller.abort(); } catch (_err) {}
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const seq = _providerActivityEventsState.seq + 1;
+    _providerActivityEventsState.seq = seq;
+    _providerActivityEventsState.controller = controller;
     _providerActivityEventsState.name = name;
+    _providerActivityEventsState.status = "loading";
     _providerActivityEventsState.loading = true;
     try {
-      const resp = await apiGet(`/-/admin/provider-activity/${encodeURIComponent(name)}?limit=10`);
+      const resp = await apiGet(
+        `/-/admin/provider-activity/${encodeURIComponent(name)}?limit=10`,
+        { signal: controller ? controller.signal : undefined },
+      );
+      if (seq !== _providerActivityEventsState.seq) return;
       const activity = (resp && resp.activity) || null;
-      const aggregate = (state.data.providerActivity || {})[name] || {};
-      if (activity) {
-        // Merge events into the cached aggregate so renderProviderDrawer picks them up.
-        state.data.providerActivity[name] = { ...aggregate, ...activity };
-      }
+      const activityMap = state.data.providerActivity || (state.data.providerActivity = {});
+      const aggregate = activityMap[name] || {};
+      const merged = {
+        ...aggregate,
+        ...(activity || {}),
+        events: Array.isArray(activity?.events) ? activity.events : [],
+        probeEvents: Array.isArray(activity?.probeEvents) ? activity.probeEvents : [],
+      };
+      activityMap[name] = merged;
+      _providerActivityEventsState.status = "ready";
       _providerActivityEventsState.loaded = true;
-      // Only patch the DOM if the drawer is still showing the same provider and tab.
-      if (state.providerDrawerName !== name || state.providerDrawerTab !== "overview") return;
-      const lists = document.querySelectorAll("[data-provider-activity-list]");
-      const list = Array.from(lists).find((el) => el.getAttribute("data-provider-activity-list") === name);
-      if (list) {
-        const events = Array.isArray(activity?.events) ? activity.events : [];
-        const recent = events.slice(-10).reverse();
-        list.innerHTML = recent.length
-          ? recent.map(providerActivityRow).join("")
-          : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_activity_empty"))}</div>`;
-      }
-      const probeLists = document.querySelectorAll("[data-provider-probe-list]");
-      const probeList = Array.from(probeLists).find((el) => el.getAttribute("data-provider-probe-list") === name);
-      if (probeList) {
-        const probes = Array.isArray(activity?.probeEvents) ? activity.probeEvents : [];
-        const visibleProbes = probes.slice(0, 10);
-        probeList.innerHTML = visibleProbes.length
-          ? visibleProbes.map(providerProbeRow).join("")
-          : `<div class="empty pad-slim">${escapeHtml(t("prov.overview_probe_empty"))}</div>`;
-        // Keep the merged activity card's patrol tab badge and alert dot in
-        // sync with the freshly loaded probe evidence.
-        const badge = document.querySelector("[data-provider-probe-count]");
-        if (badge) badge.textContent = fmtInt(probes.length);
-        const hasFailed = visibleProbes.some((probe) => probeTone(probe) === "bad");
-        const probeTab = document.querySelector('[data-provider-activity-tab="probes"]');
-        if (probeTab) probeTab.classList.toggle("is-alert", hasFailed);
-        if (hasFailed && !state.providerOverviewActivityTab) {
-          switchProviderActivityPane(probeList.closest(".provider-overview-activity-card"), "probes");
-        }
-      }
-    } catch (_err) {
-      // Best-effort enrichment; leave the placeholder in place on failure.
+      _syncProviderActivityDOM(name, merged);
+    } catch (err) {
+      if (seq !== _providerActivityEventsState.seq) return;
+      if (err && err.name === "AbortError") return;
+      _providerActivityEventsState.status = "error";
+      _providerActivityEventsState.loaded = true;
+      _syncProviderActivityDOM(name, (state.data.providerActivity || {})[name] || { events: [], probeEvents: [] });
     } finally {
-      _providerActivityEventsState.loading = false;
+      if (seq === _providerActivityEventsState.seq) {
+        _providerActivityEventsState.loading = false;
+        _providerActivityEventsState.controller = null;
+      }
     }
   }
 
   // Reset the lazy events cache when the drawer provider changes or closes, so
-  // switching providers re-fetches the right event list exactly once.
+  // switching providers aborts any stale in-flight request and re-fetches once.
   function resetProviderActivityEventsCache(name) {
     if (_providerActivityEventsState.name !== name) {
+      if (_providerActivityEventsState.controller) {
+        try { _providerActivityEventsState.controller.abort(); } catch (_err) {}
+      }
+      _providerActivityEventsState.controller = null;
+      _providerActivityEventsState.seq += 1;
       _providerActivityEventsState.name = name || "";
+      _providerActivityEventsState.status = "idle";
+      _providerActivityEventsState.loading = false;
       _providerActivityEventsState.loaded = false;
     }
   }
@@ -8768,6 +8967,7 @@ import {
           applyMutationResult(result, { drawer: true });
           setNotice(t("notice.models_refreshed", { provider }), "ok");
           scheduleBackgroundRefresh({ quiet: true, preserveNotice: true, staticData: true });
+          _maybeScheduleCapabilityFollowUp();
           renderProviderDrawer({ force: true });
         } catch (err) {
           setNotice(t("notice.model_refresh_failed", { error: err.message }), "bad");
@@ -10542,9 +10742,15 @@ import {
       renderProviderModelMap(config);
       renderConfigProviders(config);
       renderAuditTrail();
-      _lastRenderedConfigObject = config;
-      _lastRenderedConfigLocale = locale;
-      state.forceConfigRender = false;
+      const childPreserved =
+        (!state.forceConfigRender && shouldPreserveContainer("#configProviders"))
+        || (!state.forceModelRoutesRender && shouldPreserveContainer("#modelRoutesPanel"))
+        || shouldPreserveContainer("#globalProxyForm");
+      if (!childPreserved) {
+        _lastRenderedConfigObject = config;
+        _lastRenderedConfigLocale = locale;
+        state.forceConfigRender = false;
+      }
     }
     if (overlayChanged) {
       renderOverlaySafety(config);
@@ -10576,7 +10782,8 @@ import {
     if (!target) return;
     const data = state.data.conversionDiagnostics;
     if (!data) {
-      updateDOM(target, `<span class="conversion-diagnostics-empty">${iconSvg("rotate")}<span>${escapeHtml(t("model_usage.loading"))}</span></span>`);
+      const emptyMsg = state.staticDataState === "loading" ? t("model_usage.loading") : t("cfg.diagnostics_empty");
+      updateDOM(target, `<span class="conversion-diagnostics-empty">${iconSvg(state.staticDataState === "loading" ? "rotate" : "alert")}<span>${escapeHtml(emptyMsg)}</span></span>`);
       renderConversionDiagRecords();
       return;
     }
@@ -10627,17 +10834,23 @@ import {
   }
 
   async function loadModelUsage({ force = false } = {}) {
-    if (state.configTab !== "models" || state.modelUsageLoading) return;
+    if (state.configTab !== "models") return;
+    if (!force && state.modelUsageLoading) return;
     if (state.data.modelUsage && !force) {
+      state.modelUsageStatus = "ready";
       renderModelUsage();
       return;
     }
+    const { seq, signal } = _modelUsageLoader.start();
     state.modelUsageLoading = true;
+    state.modelUsageStatus = "loading";
+    state.modelUsageError = "";
     const tableTarget = el("modelUsageTable");
     tableTarget?.setAttribute("aria-busy", "true");
     el("usageStatisticsRefresh")?.classList.toggle("is-loading", true);
     if (!state.data.modelUsage) updateDOM(tableTarget, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
     await ensureUsageStatisticsDimensions();
+    if (!_modelUsageLoader.isCurrent(seq)) return;
     const params = modelUsageParams();
     params.set("query", state.modelUsageQuery || "");
     params.set("sort", state.modelUsageSort || "calls");
@@ -10645,14 +10858,23 @@ import {
     params.set("limit", String(MODEL_USAGE_PAGE_SIZE));
     params.set("offset", String(Math.max(0, Number(state.modelUsagePage || 0)) * MODEL_USAGE_PAGE_SIZE));
     try {
-      state.data.modelUsage = await apiGet(`/-/admin/models/usage?${params.toString()}`);
+      const payload = await apiGet(`/-/admin/models/usage?${params.toString()}`, { signal });
+      if (!_modelUsageLoader.isCurrent(seq)) return;
+      state.data.modelUsage = payload;
+      state.modelUsageStatus = "ready";
+      _modelUsageLoader.succeed(seq);
       renderModelUsage();
     } catch (err) {
+      if (!_modelUsageLoader.fail(seq, err)) return;
+      state.modelUsageStatus = "error";
+      state.modelUsageError = errorMessageFrom(err);
       updateDOM(el("modelUsageTable"), `<div class="notice danger pad">${escapeHtml(t("model_usage.failed", { error: err.message }))}</div>`);
     } finally {
-      state.modelUsageLoading = false;
-      tableTarget?.setAttribute("aria-busy", "false");
-      el("usageStatisticsRefresh")?.classList.toggle("is-loading", false);
+      if (_modelUsageLoader.isCurrent(seq)) {
+        state.modelUsageLoading = false;
+        tableTarget?.setAttribute("aria-busy", "false");
+        el("usageStatisticsRefresh")?.classList.toggle("is-loading", false);
+      }
     }
   }
 
@@ -10790,11 +11012,15 @@ import {
     updateDOM(body, `<div class="empty pad">${escapeHtml(t("model_usage.loading"))}</div>`);
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
+    const { seq, signal } = _usageModelDrawerLoader.start();
     try {
-      const detail = await apiGet(`/-/admin/models/usage/${encodeURIComponent(modelName)}?${modelUsageParams().toString()}`);
+      const detail = await apiGet(`/-/admin/models/usage/${encodeURIComponent(modelName)}?${modelUsageParams().toString()}`, { signal });
+      if (!_usageModelDrawerLoader.isCurrent(seq)) return;
+      _usageModelDrawerLoader.succeed(seq);
       state.data.modelUsageDetail = detail;
       renderUsageModelDrawer(detail);
     } catch (err) {
+      if (!_usageModelDrawerLoader.fail(seq, err)) return;
       updateDOM(body, `<div class="notice danger pad">${escapeHtml(t("model_usage.failed", { error: err.message }))}</div>`);
     }
   }
@@ -11971,16 +12197,18 @@ import {
       // Clear dirty state for all tracked containers — the mutation has been
       // saved to the server and the forced re-render below will show new values.
       clearAllDirty();
+      if (document.activeElement && typeof document.activeElement.blur === "function") {
+        document.activeElement.blur();
+      }
       const applied = applyMutationResult(result, {
+        drawer: Boolean(state.providerDrawerName),
         skipConfig: Boolean(mutation && result?.config !== undefined),
       });
       if (!applied) {
         state.forceConfigRender = true;
         state.forceModelRoutesRender = true;
-        renderAll();
-      }
-      if (document.activeElement && typeof document.activeElement.blur === "function") {
-        document.activeElement.blur();
+        renderAll({ force: true });
+        if (state.providerDrawerName) renderProviderDrawer({ force: true });
       }
       setNotice(t("notice.saved"), "ok", { key: "mutation:config" });
       scheduleBackgroundRefresh({ quiet: true, preserveNotice: true, staticData: true });
@@ -11995,6 +12223,10 @@ import {
     } finally {
       mutationScope.finish();
       finishBusy();
+      // Optimistic toggle actions should not leave their host container marked
+      // dirty in _dirtyContainers and stall subsequent capability/status updates.
+      clearDirty("#providerDrawer");
+      clearDirty("#providersTable");
     }
   }
 
@@ -12039,11 +12271,15 @@ import {
     drawer.setAttribute("aria-hidden", "false");
     el("drawerSubtitle").textContent = requestId;
     updateDOM(el("drawerBody"), `<div class="empty">${escapeHtml(t("req.detail_loading"))}</div>`);
+    const { seq, signal } = _requestDetailLoader.start();
     try {
-      const detail = await apiGet(`/-/admin/requests/${encodeURIComponent(requestId)}`);
+      const detail = await apiGet(`/-/admin/requests/${encodeURIComponent(requestId)}`, { signal });
+      if (!_requestDetailLoader.isCurrent(seq)) return;
+      _requestDetailLoader.succeed(seq);
       _currentRequestDetail = detail && typeof detail === "object" ? detail : null;
       renderDrawer(detail);
     } catch (err) {
+      if (!_requestDetailLoader.fail(seq, err)) return;
       _currentRequestDetail = null;
       updateDOM(el("drawerBody"), `<div class="notice">${escapeHtml(t("req.detail_failed", { error: err.message }))}</div>`);
     }
@@ -13081,6 +13317,22 @@ import {
     document.addEventListener("change", _markContainerDirty, true);
     document.addEventListener("submit", _clearContainerDirtyOnSubmit, true);
 
+    // Flush any poll/capability updates that were deferred while the cursor
+    // rested on an open drawer as soon as the pointer leaves.
+    document.querySelectorAll(".drawer, .mobile-settings-drawer").forEach((drawerEl) => {
+      drawerEl.addEventListener("mouseleave", () => {
+        if (!_deferredRenderAllPending && !_deferredDrawerRenderPending) return;
+        requestAnimationFrame(() => {
+          if (pointerOverOpenDrawer()) return;
+          if (_deferredRenderAllPending) {
+            renderAll();
+          } else if (_deferredDrawerRenderPending) {
+            renderProviderDrawer();
+          }
+        });
+      });
+    });
+
     // Bind the settings drawer/tab controls immediately: the elements live in
     // static HTML, and waiting for the first data render left the "create key"
     // button inert for seconds on slow networks (perceived as drawer lag).
@@ -13993,8 +14245,11 @@ import {
     drawer.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
 
+    const { seq, signal } = _modelDrawerLoader.start();
     try {
-      const result = await apiGet(`/-/admin/model-summary/${encodeURIComponent(modelName)}`);
+      const result = await apiGet(`/-/admin/model-summary/${encodeURIComponent(modelName)}`, { signal });
+      if (!_modelDrawerLoader.isCurrent(seq)) return;
+      _modelDrawerLoader.succeed(seq);
       if (result.error) {
         // suggestion 是 {slug, name, score} 对象（也可能在旧版本是纯字符串）
         const sugRaw = result.suggestion;
@@ -14096,6 +14351,7 @@ import {
         `);
       }
     } catch (err) {
+      if (!_modelDrawerLoader.fail(seq, err)) return;
       updateDOM(body, `
         <div class="notice danger pad" style="margin: 15px);">
           <strong>Fetch Failed</strong>
