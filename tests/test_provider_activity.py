@@ -201,6 +201,16 @@ class ProviderActivitySummaryTests(unittest.TestCase):
         self.assertEqual(obs.latest_successful_model_for_provider("beta"), "m")
         self.assertIsNone(obs.latest_successful_model_for_provider("missing"))
 
+    def test_probe_preserves_request_only_summary(self):
+        obs = _obs()
+        before = obs.provider_activity_summary(include_probes=False)
+        obs.record_health_probe({"provider": "alpha", "outcome": "success"})
+        self.assertIs(before, obs.provider_activity_summary(include_probes=False))
+        self.assertIn("alpha", obs.provider_activity_summary())
+        _record(obs, "r1", attempts=[(_attempt("r1", provider="alpha"), "success")],
+                status_code=200, final_provider="alpha")
+        self.assertEqual(obs.provider_activity_summary(include_probes=False)["alpha"]["total"], 1)
+
     def test_summary_cache_is_reused_until_request_or_probe_activity_changes(self):
         obs = _obs()
         attempt = _attempt("r1", provider="alpha")

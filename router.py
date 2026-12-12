@@ -198,6 +198,7 @@ class UpstreamRouter:
         self._snapshot_cache: Optional[Tuple[float, Dict[str, Any]]] = None
         self._state_version: int = 0
         self._routing_order_version: int = 0
+        self._auto_order_version = 0
         self._provider_order_cache: Dict[tuple, list] = {}
         self._live_metrics: Dict[str, Dict[str, float]] = {}
 
@@ -315,6 +316,7 @@ class UpstreamRouter:
             order_cache_key = (
                 self._model_cache_version,
                 self._routing_order_version,
+                self._auto_order_version if mode == "auto" else 0,
                 canonical_model,
                 client_format,
                 allowed_tup,
@@ -516,6 +518,7 @@ class UpstreamRouter:
                 ps.cooldown_until = 0.0
             self._compatibility_state.pop(self._compatibility_key(attempt), None)
             lm = self._live_metrics.get(attempt.provider)
+            previous = self._live_penalty(lm, now)
             if lm is None:
                 lm = {"ewma_ttfb_ms": 0.0, "ewma_err": 0.0, "samples": 0.0, "updated_at": now}
                 self._live_metrics[attempt.provider] = lm
@@ -525,7 +528,8 @@ class UpstreamRouter:
                 lm["ewma_ttfb_ms"] = lat_f if lm["ewma_ttfb_ms"] <= 0.0 else (0.7 * lm["ewma_ttfb_ms"] + 0.3 * lat_f)
             lm["samples"] += 1.0
             lm["updated_at"] = now
-            self._routing_order_version += 1
+            if previous != self._live_penalty(lm, now):
+                self._auto_order_version += 1
             self._invalidate_snapshot_locked()
         # 成功不需要额外行为
         _ = now
@@ -634,13 +638,15 @@ class UpstreamRouter:
                 ps.cooldown_until = max(ps.cooldown_until, now + provider_cooldown_s)
             if error_type in ("server_error", "network_error", "unknown", "rate_limited", "quota_or_balance"):
                 lm = self._live_metrics.get(attempt.provider)
+                previous = self._live_penalty(lm, now)
                 if lm is None:
                     lm = {"ewma_ttfb_ms": 0.0, "ewma_err": 0.0, "samples": 0.0, "updated_at": now}
                     self._live_metrics[attempt.provider] = lm
                 lm["ewma_err"] = 0.7 * lm["ewma_err"] + 0.3
                 lm["samples"] += 1.0
                 lm["updated_at"] = now
-                self._routing_order_version += 1
+                if previous != self._live_penalty(lm, now):
+                    self._auto_order_version += 1
             self._invalidate_snapshot_locked()
         return {
             "scope": cooldown_scope,
@@ -1486,8 +1492,13 @@ class UpstreamRouter:
         background loop) with the output of
         ``ProxyObservability.provider_health_scores()``.
         """
-        self._health_scores = scores or {}
-        self._routing_order_version += 1
+        with self._lock:
+            old = self._health_scores.get("providers") or {}
+            new = (scores or {}).get("providers") or {}
+            self._health_scores = scores or {}
+            if any(self._score_penalty(old.get(p)) != self._score_penalty(new.get(p))
+                   for p in old.keys() | new.keys()):
+                self._auto_order_version += 1
 
     def update_provider_priority(self, provider: str, priority: int) -> None:
         """Hot-update a single provider's priority without rebuilding Router.
@@ -1533,29 +1544,26 @@ class UpstreamRouter:
         - score < 25  → −20 (severe degradation)
         Plus immediate inline EWMA demotion when recent requests fail or stall.
         """
-        penalty = 0
         score_data = (self._health_scores.get("providers") or {}).get(provider)
-        if isinstance(score_data, dict):
-            score = int(score_data.get("score", 100) or 100)
-            if score < 25:
-                penalty = 20
-            elif score < 50:
-                penalty = 10
-            elif score < 75:
-                penalty = 5
-        lm = self._live_metrics.get(provider)
-        if isinstance(lm, dict) and lm.get("samples", 0.0) >= 2.0 and (time.time() - lm.get("updated_at", 0.0)) < 300.0:
-            ewma_err = float(lm.get("ewma_err", 0.0))
-            ewma_ttfb = float(lm.get("ewma_ttfb_ms", 0.0))
-            if ewma_err >= 0.5:
-                penalty += 15
-            elif ewma_err >= 0.35:
-                penalty += 8
-            if ewma_ttfb >= 8000.0:
-                penalty += 10
-            elif ewma_ttfb >= 5000.0:
-                penalty += 5
-        return base_priority - penalty
+        return base_priority - self._score_penalty(score_data) - self._live_penalty(
+            self._live_metrics.get(provider), time.time()
+        )
+
+    @staticmethod
+    def _score_penalty(data):
+        if not isinstance(data, dict) or data.get("score") in (None, ""):
+            return 0
+        score = int(data["score"])
+        return 20 if score < 25 else 10 if score < 50 else 5 if score < 75 else 0
+
+    @staticmethod
+    def _live_penalty(lm, now):
+        if not lm or lm["samples"] < 2 or now - lm["updated_at"] >= 300:
+            return 0
+        error, latency = lm["ewma_err"], lm["ewma_ttfb_ms"]
+        return (15 if error >= 0.5 else 8 if error >= 0.35 else 0) + (
+            10 if latency >= 8000 else 5 if latency >= 5000 else 0
+        )
 
     def _provider_priority(self, provider: str, override: Optional[Any] = None) -> int:
         if override is not None:

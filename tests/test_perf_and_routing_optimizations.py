@@ -338,6 +338,16 @@ class ClientDisconnectCancellationTests(unittest.TestCase):
             prefetch_first_stream_line(sock_up, 5.0, client_disconnect_fn=lambda: True)
         self.assertTrue(sock_up.closed)
 
+        # A heartbeat-only connection never raises a socket timeout.
+        sock_up = _SlowSocketUpstream()
+        lines = iter([b": heartbeat\n", b"data: late\n"])
+        sock_up.readline = lambda: next(lines)
+        disconnected = iter([False, True])
+        with patch("stream_adapters.time.monotonic", side_effect=[0, 0, 0.3]):
+            with self.assertRaises(ClientDisconnectError):
+                prefetch_first_stream_line(sock_up, 5.0, client_disconnect_fn=lambda: next(disconnected))
+        self.assertTrue(sock_up.closed)
+
     def test_chat_handler_client_disconnect_logs_499_without_report_failure(self):
         report_failures = []
         attempt = Attempt(

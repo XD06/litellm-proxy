@@ -155,6 +155,29 @@ class TestAutoRoutingMode(unittest.TestCase):
         # All healthy → same as base priority order
         self.assertEqual(providers_in_order, ["alpha", "beta", "gamma"])
 
+    def test_auto_order_tracks_penalty_transitions(self):
+        cfg = _base_config()
+        cfg["routing"]["provider_select"] = "auto"
+        router = UpstreamRouter(cfg)
+
+        def first():
+            return next(router.iter_attempts("gpt-4", False, "test"))
+
+        alpha = first()
+        self.assertEqual(alpha.provider, "alpha")
+        router.report_success(alpha, latency_ms=9000)
+        self.assertEqual(first().provider, "alpha")
+        router.report_success(alpha, latency_ms=9000)
+        self.assertEqual(first().provider, "beta")
+        version = router._auto_order_version
+        router.report_success(alpha, latency_ms=9000)
+        router.update_health_scores({"providers": {"alpha": {"score": 95}}})
+        self.assertEqual(router._auto_order_version, version)
+        router.update_health_scores({"providers": {"beta": {"score": 0}}})
+        self.assertEqual(first().provider, "gamma")
+        router.report_success(alpha, latency_ms=100)
+        self.assertEqual(first().provider, "alpha")
+
     def test_auto_adjusted_priority_thresholds(self):
         """Verify the penalty tiers in _auto_adjusted_priority."""
         cfg = _base_config()

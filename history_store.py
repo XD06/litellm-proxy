@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from routing_explain import enrich_request, summarize_request
 from usage_accounting import (
-    add_usage_totals,
+    has_normalized_usage,
     calculate_cost_usd,
     empty_usage,
     has_usage,
@@ -1617,7 +1617,7 @@ class RequestHistoryStore:
             start = end - bucket_s * buckets
             series = [self._new_bucket(start + i * bucket_s, bucket_s) for i in range(buckets)]
             with self._read_connection() as conn:
-                rows = conn.execute(
+                cursor = conn.execute(
                     """
                     SELECT request_id, client_format, model, status_code, duration_ms,
                            first_byte_ms, finished_at, input_tokens,
@@ -1629,27 +1629,30 @@ class RequestHistoryStore:
                     ORDER BY finished_at ASC
                     """,
                     (start, end),
-                ).fetchall()
-                request_ids = [row["request_id"] for row in rows]
-                attempts_by_request = self._timeseries_attempts_batch(conn, request_ids)
-                for row in rows:
-                    usage = {
-                        column: int(row[column] or 0)
-                        for column in empty_usage()
-                    }
-                    item = {
-                        "request_id": str(row["request_id"] or ""),
-                        "client_format": str(row["client_format"] or "unknown"),
-                        "model": str(row["model"] or ""),
-                        "status_code": int(row["status_code"] or 0),
-                        "duration_ms": int(row["duration_ms"] or 0),
-                        "first_byte_ms": int(row["first_byte_ms"] or 0),
-                        "finished_at": int(row["finished_at"] or 0),
-                        "usage": usage,
-                        "cost_usd": round(float(row["cost_usd"] or 0), 10),
-                    }
-                    item["attempts"] = attempts_by_request.get(item["request_id"], [])
-                    self._add_to_bucket(series, start, bucket_s, item)
+                )
+                # Bound intermediate rows and attempt dictionaries even for a
+                # seven-day window. Keep chronological rounding order intact.
+                while rows := cursor.fetchmany(500):
+                    request_ids = [row["request_id"] for row in rows]
+                    attempts_by_request = self._timeseries_attempts_batch(conn, request_ids)
+                    for row in rows:
+                        usage = {
+                            column: int(row[column] or 0)
+                            for column in empty_usage()
+                        }
+                        item = {
+                            "request_id": str(row["request_id"] or ""),
+                            "client_format": str(row["client_format"] or "unknown"),
+                            "model": str(row["model"] or ""),
+                            "status_code": int(row["status_code"] or 0),
+                            "duration_ms": int(row["duration_ms"] or 0),
+                            "first_byte_ms": int(row["first_byte_ms"] or 0),
+                            "finished_at": int(row["finished_at"] or 0),
+                            "usage": usage,
+                            "cost_usd": round(float(row["cost_usd"] or 0), 10),
+                        }
+                        item["attempts"] = attempts_by_request.get(item["request_id"], [])
+                        self._add_to_bucket(series, start, bucket_s, item)
             for bucket in series:
                 count = int(bucket.get("duration_ms_count") or 0)
                 total = int(bucket.get("duration_ms_total") or 0)
@@ -2480,17 +2483,22 @@ class RequestHistoryStore:
                 bucket["first_byte_ms_min"] = first_byte_ms
             else:
                 bucket["first_byte_ms_min"] = min(int(bucket["first_byte_ms_min"]), first_byte_ms)
-        usage_totals = normalize_usage(item.get("usage") or item)
-        if has_usage(usage_totals):
+        usage_totals = normalize_usage(item["usage"])
+        if has_normalized_usage(usage_totals):
             cost_usd = safe_float(item.get("cost_usd"))
-            add_usage_totals(bucket["usage"], usage_totals, cost_usd=cost_usd)
-            model_usage = bucket["by_model_usage"].setdefault(item.get("model") or "", empty_usage_with_cost())
-            add_usage_totals(model_usage, usage_totals, cost_usd=cost_usd)
+            cls._add_bucket_usage(bucket["usage"], usage_totals, cost_usd)
+            model = item.get("model") or ""
+            if model not in bucket["by_model_usage"]:
+                bucket["by_model_usage"][model] = empty_usage_with_cost()
+            cls._add_bucket_usage(bucket["by_model_usage"][model], usage_totals, cost_usd)
         for attempt in item.get("attempts") or []:
             cls._inc_dict(bucket["by_provider_attempts"], attempt.get("provider") or "unknown")
             cls._inc_dict(bucket["by_upstream_format_attempts"], attempt.get("upstream_format") or "unknown")
-            cls._inc_nested_attempt(bucket["by_provider"], attempt.get("provider") or "unknown", attempt)
-            cls._inc_nested_attempt(bucket["by_upstream_format"], attempt.get("upstream_format") or "unknown", attempt)
+            usage = normalize_usage(attempt["usage"])
+            if not has_normalized_usage(usage):
+                usage = None
+            cls._inc_nested_attempt(bucket["by_provider"], attempt.get("provider") or "unknown", attempt, usage)
+            cls._inc_nested_attempt(bucket["by_upstream_format"], attempt.get("upstream_format") or "unknown", attempt, usage)
             if attempt.get("error_type"):
                 cls._inc_dict(bucket["by_error_type"], attempt.get("error_type"))
             if attempt.get("reason"):
@@ -3096,11 +3104,20 @@ class RequestHistoryStore:
             "by_model_usage": {},
         }
 
+    @staticmethod
+    def _add_bucket_usage(target: dict, usage: Dict[str, int], cost_usd: float) -> None:
+        # Both destinations start at zero and share the same normalized input.
+        for key, value in usage.items():
+            target[key] += value
+        target["cost_usd"] = round(target["cost_usd"] + cost_usd, 10)
+
     @classmethod
-    def _inc_nested_attempt(cls, root: Dict[str, Any], key: str, attempt: Dict[str, Any]) -> None:
-        entry = root.setdefault(
-            str(key),
-            {
+    def _inc_nested_attempt(
+        cls, root: Dict[str, Any], key: str, attempt: Dict[str, Any], usage: Optional[Dict[str, int]]
+    ) -> None:
+        entry = root.get(key)
+        if entry is None:
+            entry = root[key] = {
                 "attempts": 0,
                 "success": 0,
                 "failed": 0,
@@ -3108,8 +3125,7 @@ class RequestHistoryStore:
                 "by_failure_reason": {},
                 "by_http_status": {},
                 "usage": empty_usage_with_cost(),
-            },
-        )
+            }
         outcome = str(attempt.get("outcome") or "")
         entry["attempts"] += 1
         if outcome == "success":
@@ -3122,9 +3138,8 @@ class RequestHistoryStore:
             cls._inc_dict(entry["by_failure_reason"], attempt.get("reason"))
         if attempt.get("http_status") is not None:
             cls._inc_dict(entry["by_http_status"], str(int(attempt.get("http_status") or 0)))
-        usage_totals = normalize_usage(attempt.get("usage") or attempt)
-        if has_usage(usage_totals):
-            add_usage_totals(entry["usage"], usage_totals, cost_usd=attempt.get("cost_usd"))
+        if usage is not None:
+            cls._add_bucket_usage(entry["usage"], usage, safe_float(attempt.get("cost_usd")))
 
     @staticmethod
     def _inc_dict(d: Dict[str, int], key: str) -> None:

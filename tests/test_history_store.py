@@ -283,6 +283,30 @@ class RequestHistoryStoreTests(unittest.TestCase):
         self.assertEqual(attempt["upstream_error_code"], "invalid_request_error")
         self.assertEqual(attempt["upstream_error_param"], "content[].thinking")
 
+    def test_timeseries_preserves_totals_across_batches(self):
+        store = self.store()
+        store._ensure_ready()
+        now = int(time.time())
+        with store._connection() as conn:
+            for index in range(501):
+                item = sample_request(str(index), finished_at=now, status_code=502 if index == 500 else 200)
+                item["usage"] = {"input_tokens": 5, "cached_input_tokens": 2, "output_tokens": 4}
+                store._insert_request(conn, item)
+        with patch("history_store.time.time", return_value=now), patch.object(
+            store, "_timeseries_attempts_batch", wraps=store._timeseries_attempts_batch
+        ) as batches:
+            bucket = store.timeseries(bucket_s=60, buckets=1)["buckets"][0]
+        self.assertEqual([len(call.args[1]) for call in batches.call_args_list], [500, 1])
+        self.assertEqual(bucket["success"], 500)
+        self.assertEqual(bucket["failed"], 1)
+        self.assertEqual(bucket["usage"]["cached_input_tokens"], 1002)
+        self.assertEqual(bucket["usage"]["total_tokens"], 4509)
+        self.assertEqual(bucket["usage"]["cost_usd"], 0.008016)
+        self.assertEqual(bucket["by_model_usage"]["client-model"], bucket["usage"])
+        self.assertEqual(bucket["by_provider"]["alpha"], bucket["by_upstream_format"]["chat_completions"])
+        self.assertEqual(bucket["by_provider"]["alpha"]["usage"]["total_tokens"], 5010)
+        self.assertEqual(bucket["by_error_type"], {"server_error": 1})
+
     def test_timeseries_aggregates_persisted_history(self):
         store = self.store()
         now = int(time.time())

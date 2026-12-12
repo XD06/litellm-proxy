@@ -95,6 +95,7 @@ class ProxyObservability:
         # Cache for failure_summary — invalidated whenever _recent changes.
         self._failure_summary_cache: Optional[Dict[str, Any]] = None
         self._provider_activity_version = 0
+        self._probe_version = 0
         self._provider_activity_cache: Dict[tuple, Dict[str, Dict[str, Any]]] = {}
         self._init_o1_caches_locked()
         # Wall-clock time of the most recent request completion (success or
@@ -1126,7 +1127,11 @@ class ProxyObservability:
                 pass
         with self._lock:
             self._health_probe_events.appendleft(item)
-            self._invalidate_provider_activity_locked()
+            # Auto routing uses real requests only. Keep those aggregates warm.
+            self._probe_version += 1
+            self._provider_activity_cache = {
+                key: value for key, value in self._provider_activity_cache.items() if not key[3]
+            }
         # Durable copy: the in-memory deque is capped (~200 events shared by
         # every provider) and lost on restart, which made patrol records
         # vanish long before the next 6-12h patrol round. SQLite keeps a
@@ -1249,6 +1254,7 @@ class ProxyObservability:
             if cached is not None:
                 return cached
             version = self._provider_activity_version
+            probe_version = self._probe_version
             recent = list(self._recent)  # Reference, don't copy
             probe_events = list(self._health_probe_events) if include_probes else ()
         summary = self._provider_activity_from_recent(recent, limit, include_events=include_events)
@@ -1267,7 +1273,7 @@ class ProxyObservability:
                 durable_latest=durable_latest,
             )
         with self._lock:
-            if version == self._provider_activity_version:
+            if version == self._provider_activity_version and (not include_probes or probe_version == self._probe_version):
                 self._provider_activity_cache[cache_key] = summary
         return summary
 

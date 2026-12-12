@@ -286,11 +286,22 @@ def prefetch_initial_stream_lines(
     initial_slice = min(timeout_f, 1.5) if client_disconnect_fn is not None else timeout_f
     if set_response_read_timeout(upstream, initial_slice):
         deadline = time.monotonic() + timeout_f
+        next_disconnect_check = 0.0
         initial = []
         skipped_count = 0
         skipped_bytes = 0
         while True:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            # Heartbeats can keep readline succeeding indefinitely without data.
+            if client_disconnect_fn is not None and now >= next_disconnect_check:
+                if client_disconnect_fn():
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+                    raise ClientDisconnectError("client disconnected before first stream event")
+                next_disconnect_check = now + 0.25
+            remaining = deadline - now
             if remaining <= 0:
                 try:
                     upstream.close()
