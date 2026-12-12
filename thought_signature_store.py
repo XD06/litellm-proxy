@@ -43,6 +43,9 @@ class GoogleThoughtSignatureStore:
         self.limits = limits or SignatureStoreLimits()
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._save_count = 0
+        self._last_purge_ts = 0.0
+        self._approx_count = 0
 
     def initialize(self) -> "GoogleThoughtSignatureStore":
         parent = os.path.dirname(self.path)
@@ -51,6 +54,8 @@ class GoogleThoughtSignatureStore:
         with self._lock:
             conn = sqlite3.connect(self.path, check_same_thread=False)
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA busy_timeout=2000")
             conn.execute(
                 """
@@ -67,6 +72,8 @@ class GoogleThoughtSignatureStore:
             conn.commit()
             self._conn = conn
             self._purge_expired_locked()
+            self._last_purge_ts = time.monotonic()
+            self._approx_count = self.count_untouched()
         return self
 
     def save(self, signatures: Dict[str, str]) -> int:
@@ -84,9 +91,17 @@ class GoogleThoughtSignatureStore:
                 "INSERT OR REPLACE INTO google_thought_signatures (call_id, signature, updated_at) VALUES (?, ?, ?)",
                 rows,
             )
+            self._save_count += 1
+            self._approx_count += len(rows)
+            mono_now = time.monotonic()
+            if self._save_count % 64 == 0 or mono_now - self._last_purge_ts >= 60.0:
+                self._purge_expired_locked(commit=False)
+                self._last_purge_ts = mono_now
+                self._approx_count = self.count_untouched()
+            if self._approx_count > self.limits.max_records:
+                self._trim_locked(commit=False)
+                self._approx_count = min(self._approx_count, self.limits.max_records)
             self._conn.commit()
-            self._purge_expired_locked()
-            self._trim_locked()
         return len(rows)
 
     def get(self, call_id: str) -> Optional[str]:
@@ -115,12 +130,13 @@ class GoogleThoughtSignatureStore:
                 return 0
             return int(self._conn.execute("SELECT COUNT(*) FROM google_thought_signatures").fetchone()[0] or 0)
 
-    def _purge_expired_locked(self) -> None:
+    def _purge_expired_locked(self, *, commit: bool = True) -> None:
         cutoff = time.time() - self.limits.ttl_seconds
         self._conn.execute("DELETE FROM google_thought_signatures WHERE updated_at < ?", (cutoff,))
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
-    def _trim_locked(self) -> None:
+    def _trim_locked(self, *, commit: bool = True) -> None:
         excess = self.count_untouched() - self.limits.max_records
         if excess <= 0:
             return
@@ -130,7 +146,8 @@ class GoogleThoughtSignatureStore:
             ")",
             (excess,),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def count_untouched(self) -> int:
         # Internal helper without the public lock re-entry.

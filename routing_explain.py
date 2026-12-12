@@ -18,14 +18,39 @@ def enrich_request(item: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def summarize_request(item: Dict[str, Any]) -> Dict[str, Any]:
-    attempts = list(item.get("attempts") or [])
-    routing_trace = list(item.get("routing_trace") or [])
+    attempts = item.get("attempts") or ()
+    if not isinstance(attempts, (list, tuple)):
+        attempts = list(attempts)
+    routing_trace = item.get("routing_trace") or ()
+    if not isinstance(routing_trace, (list, tuple)):
+        routing_trace = list(routing_trace)
     status_code = int(item.get("status_code") or 0)
-    failed_attempts = [a for a in attempts if str(a.get("outcome") or "") != "success"]
-    success_attempt = next((a for a in attempts if str(a.get("outcome") or "") == "success"), None)
+
+    failed_count = 0
+    success_attempt = None
+    providers: list = []
+    providers_seen = set()
+    formats: list = []
+    formats_seen = set()
+    for att in attempts:
+        if str(att.get("outcome") or "") == "success":
+            if success_attempt is None:
+                success_attempt = att
+        else:
+            failed_count += 1
+        prov = att.get("provider")
+        if prov:
+            prov_s = str(prov)
+            if prov_s not in providers_seen:
+                providers_seen.add(prov_s)
+                providers.append(prov_s)
+        fmt = att.get("upstream_format")
+        if fmt:
+            fmt_s = str(fmt)
+            if fmt_s not in formats_seen:
+                formats_seen.add(fmt_s)
+                formats.append(fmt_s)
     final_attempt = success_attempt or (attempts[-1] if attempts else {})
-    providers = _unique(a.get("provider") for a in attempts)
-    formats = _unique(a.get("upstream_format") for a in attempts)
 
     if not attempts:
         blockers = [
@@ -47,7 +72,7 @@ def summarize_request(item: Dict[str, Any]) -> Dict[str, Any]:
     elif success_attempt:
         provider = success_attempt.get("provider") or "unknown"
         fmt = success_attempt.get("upstream_format") or "unknown"
-        if failed_attempts:
+        if failed_count:
             headline = f"Recovered on attempt {success_attempt.get('attempt_no')}: {provider} returned a usable {fmt} response."
             outcome = "recovered"
             next_action = "Inspect earlier failed attempts only if latency or cost is unexpected."
@@ -59,20 +84,18 @@ def summarize_request(item: Dict[str, Any]) -> Dict[str, Any]:
         reason = final_attempt.get("reason") or final_attempt.get("error_type") or item.get("error") or "unknown"
         headline = f"All recorded attempts failed; final reason: {reason}."
         outcome = "failed"
-        if attempts:
-            next_action = "Check the failed attempt reasons, provider health, model support, and key state."
-        else:
-            next_action = "No provider/key candidate was available for this request."
+        next_action = "Check the failed attempt reasons, provider health, model support, and key state."
 
-    terminal_trace = next(
-        (event for event in reversed(routing_trace) if event.get("code") in ("no_candidate", "attempt_failed", "attempt_succeeded")),
-        {},
-    )
+    terminal_trace: Dict[str, Any] = {}
+    for event in reversed(routing_trace):
+        if event.get("code") in ("no_candidate", "attempt_failed", "attempt_succeeded"):
+            terminal_trace = event
+            break
     return {
         "outcome": outcome,
         "headline": headline,
         "attempts": len(attempts),
-        "failed_attempts": len(failed_attempts),
+        "failed_attempts": failed_count,
         "providers": providers,
         "upstream_formats": formats,
         "final_provider": final_attempt.get("provider") or "",

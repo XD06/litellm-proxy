@@ -43,7 +43,7 @@ SNAPSHOT_OK_TTL_S = 4 * 3600
 RETRY_INTERVAL_S = 300
 # Pause between consecutive provider fetches, to stay polite to upstreams.
 INTER_FETCH_PAUSE_S = 1.0
-DEFAULT_WORKER_COUNT = 2
+DEFAULT_WORKER_COUNT = 4
 
 
 class ModelDiscoveryQueue:
@@ -69,7 +69,7 @@ class ModelDiscoveryQueue:
         self._ok_ttl = ok_ttl_s
         self._retry_interval = retry_interval_s
         self._pause = inter_fetch_pause_s
-        self._worker_count = max(1, min(int(worker_count or 1), 4))
+        self._worker_count = max(1, min(int(worker_count or 1), 8))
         # Yield to live traffic: when network_busy_fn() reports real requests
         # are in flight or just finished, due providers are put back on a short
         # defer cadence instead of competing for bandwidth. Urgent fetches
@@ -80,7 +80,7 @@ class ModelDiscoveryQueue:
         self._defer_interval = max(1.0, float(defer_interval_s))
         self._max_defer_s = max(0.0, float(max_defer_s))
 
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._queue: List[str] = []
         self._queued: set = set()
         # provider -> next-eligible epoch seconds. A provider is only fetched
@@ -94,7 +94,6 @@ class ModelDiscoveryQueue:
         # provider -> first defer wall-clock time (starvation cap bookkeeping).
         self._deferred_since: Dict[str, float] = {}
         self._recent_results: List[Dict[str, Any]] = []
-        self._wake = threading.Event()
         self._running = False
         self._threads: List[threading.Thread] = []
 
@@ -118,7 +117,8 @@ class ModelDiscoveryQueue:
 
     def stop(self) -> None:
         self._running = False
-        self._wake.set()
+        with self._lock:
+            self._lock.notify_all()
 
     # ------------------------------------------------------------------
     # public API (non-blocking)
@@ -156,14 +156,14 @@ class ModelDiscoveryQueue:
                     # The provider is already due (cooldown popped above), so
                     # the worker may be sleeping until its old cooldown. Wake
                     # it now or a user-triggered refresh waits the full defer.
-                    self._wake.set()
+                    self._lock.notify()
                 return
             self._queued.add(provider)
             if force:
                 self._queue.insert(0, provider)
             else:
                 self._queue.append(provider)
-        self._wake.set()
+            self._lock.notify()
 
     def enqueue_all(self, *, force: bool = False) -> None:
         """Queue every currently-enabled provider.
@@ -225,14 +225,12 @@ class ModelDiscoveryQueue:
     # ------------------------------------------------------------------
     def _run(self) -> None:
         while self._running:
-            provider = self._pop_due()
-            if provider is None:
-                # Nothing due right now; wait for a wake signal or the nearest
-                # cooldown, whichever is sooner.
-                timeout = self._next_timeout()
-                self._wake.wait(timeout=timeout)
-                self._wake.clear()
-                continue
+            with self._lock:
+                provider, was_urgent = self._pop_due_locked()
+                if provider is None:
+                    timeout = self._next_timeout_locked()
+                    self._lock.wait(timeout=timeout)
+                    continue
             started = time.time()
             status = "error"
             try:
@@ -264,9 +262,9 @@ class ModelDiscoveryQueue:
                         },
                     )
                     del self._recent_results[12:]
-                self._wake.set()
-            # Polite pause between fetches.
-            if self._pause > 0:
+                    self._lock.notify()
+            # Polite pause between background fetches; urgent (force) refreshes bypass pause.
+            if self._pause > 0 and not was_urgent:
                 time.sleep(self._pause)
 
     def _should_defer(self, provider: str) -> bool:
@@ -311,47 +309,52 @@ class ModelDiscoveryQueue:
             if provider not in self._queued:
                 self._queued.add(provider)
                 self._queue.append(provider)
-        self._wake.set()
+
+    def _pop_due_locked(self) -> Tuple[Optional[str], bool]:
+        now = time.time()
+        if not self._queue:
+            return None, False
+        due_index = None
+        for idx, provider in enumerate(self._queue):
+            if provider in self._active:
+                continue
+            eligible_at = self._next_eligible.get(provider, 0)
+            if now >= eligible_at:
+                due_index = idx
+                break
+        if due_index is None:
+            return None, False
+        provider = self._queue.pop(due_index)
+        self._queued.discard(provider)
+        self._active.add(provider)
+        return provider, (provider in self._urgent)
 
     def _pop_due(self) -> Optional[str]:
         """Return the next provider that is eligible to be fetched now."""
-        now = time.time()
         with self._lock:
-            if not self._queue:
-                return None
-            # Find the first queued provider whose cooldown has elapsed.
-            due_index = None
-            for idx, provider in enumerate(self._queue):
-                if provider in self._active:
-                    continue
-                eligible_at = self._next_eligible.get(provider, 0)
-                if now >= eligible_at:
-                    due_index = idx
-                    break
-            if due_index is None:
-                return None
-            provider = self._queue.pop(due_index)
-            self._queued.discard(provider)
-            self._active.add(provider)
+            provider, _ = self._pop_due_locked()
             return provider
 
-    def _next_timeout(self) -> float:
-        """How long to wait before re-checking (nearest cooldown or a cap)."""
+    def _next_timeout_locked(self) -> float:
         now = time.time()
-        with self._lock:
-            if not self._queue:
-                return 30.0
-            nearest = None
-            for provider in self._queue:
-                if provider in self._active:
-                    continue
-                eligible_at = self._next_eligible.get(provider, 0)
-                wait = max(0.0, eligible_at - now)
-                if nearest is None or wait < nearest:
-                    nearest = wait
+        if not self._queue:
+            return 30.0
+        nearest = None
+        for provider in self._queue:
+            if provider in self._active:
+                continue
+            eligible_at = self._next_eligible.get(provider, 0)
+            wait = max(0.0, eligible_at - now)
+            if nearest is None or wait < nearest:
+                nearest = wait
         if nearest is None:
             return 30.0
         return min(30.0, max(0.5, nearest + 0.1))
+
+    def _next_timeout(self) -> float:
+        """How long to wait before re-checking (nearest cooldown or a cap)."""
+        with self._lock:
+            return self._next_timeout_locked()
 
     def _record_outcome(self, provider: str) -> str:
         """After a fetch, read the stored snapshot and schedule accordingly.
@@ -380,4 +383,4 @@ class ModelDiscoveryQueue:
             if provider not in self._queued:
                 self._queued.add(provider)
                 self._queue.append(provider)
-        self._wake.set()
+            self._lock.notify()

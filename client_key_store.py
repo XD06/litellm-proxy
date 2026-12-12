@@ -215,6 +215,9 @@ class ClientKeyStore:
             os.makedirs(parent, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
         with self._conn:
             self._conn.executescript(_SCHEMA)
         self._reload_cache_locked()
@@ -419,30 +422,31 @@ class ClientKeyStore:
     ) -> Tuple[bool, int, str, str]:
         """Pure decision: (ok, http_status, error_code, message)."""
         now = time.time() if now is None else now
-        if not record.get("enabled"):
-            return False, 403, "key_disabled", "This client key is disabled."
-        expires_at = record.get("expires_at")
-        if expires_at is not None and float(expires_at) <= now:
-            return False, 403, "key_expired", "This client key has expired."
-        rpm = int(record.get("rpm") or 0)
-        if rpm > 0:
-            window = self._rate_windows.setdefault(int(record["id"]), collections.deque())
-            while window and window[0] <= now - 60.0:
-                window.popleft()
-            if len(window) >= rpm:
-                return False, 429, "rate_limit_exceeded", (
-                    f"Rate limit exceeded for this key ({rpm} requests/min)."
+        with self._lock:
+            if not record.get("enabled"):
+                return False, 403, "key_disabled", "This client key is disabled."
+            expires_at = record.get("expires_at")
+            if expires_at is not None and float(expires_at) <= now:
+                return False, 403, "key_expired", "This client key has expired."
+            rpm = int(record.get("rpm") or 0)
+            if rpm > 0:
+                window = self._rate_windows.setdefault(int(record["id"]), collections.deque())
+                while window and window[0] <= now - 60.0:
+                    window.popleft()
+                if len(window) >= rpm:
+                    return False, 429, "rate_limit_exceeded", (
+                        f"Rate limit exceeded for this key ({rpm} requests/min)."
+                    )
+            quota = int(record.get("quota_tokens") or 0)
+            if quota > 0 and int(record.get("consumed_tokens") or 0) >= quota:
+                return False, 429, "quota_exceeded", (
+                    "Token quota exhausted for this key. Reset usage or raise the quota."
                 )
-        quota = int(record.get("quota_tokens") or 0)
-        if quota > 0 and int(record.get("consumed_tokens") or 0) >= quota:
-            return False, 429, "quota_exceeded", (
-                "Token quota exhausted for this key. Reset usage or raise the quota."
-            )
-        # A missing scope (None) is *not* an unrestricted key: keep the old
-        # fail-closed behavior for malformed/legacy rows instead of widening
-        # permissions. `model_allowed(None, ...)` means "no TLS ctx" only in
-        # the /v1/models filter, which is a different caller.
-        scope = record.get("models")
+            # A missing scope (None) is *not* an unrestricted key: keep the old
+            # fail-closed behavior for malformed/legacy rows instead of widening
+            # permissions. `model_allowed(None, ...)` means "no TLS ctx" only in
+            # the /v1/models filter, which is a different caller.
+            scope = record.get("models")
         if model is not None and (scope is None or not model_allowed(scope, model)):
             return False, 403, "model_not_allowed", (
                 f"Model '{model}' is not allowed for this client key."
@@ -474,7 +478,16 @@ class ClientKeyStore:
                         """,
                         (tokens, 0 if success else 1, cost, now, int(key_id)),
                     )
-                self._reload_cache_locked()
+                target_id = int(key_id)
+                for rec in self._by_hash.values():
+                    if rec["id"] == target_id:
+                        rec["consumed_tokens"] = int(rec.get("consumed_tokens") or 0) + tokens
+                        rec["requests_total"] = int(rec.get("requests_total") or 0) + 1
+                        if not success:
+                            rec["requests_failed"] = int(rec.get("requests_failed") or 0) + 1
+                        rec["cost_usd"] = round(float(rec.get("cost_usd") or 0.0) + cost, 10)
+                        rec["last_used_at"] = now
+                        break
             except sqlite3.Error:
                 # Accounting must never break the response path.
                 pass

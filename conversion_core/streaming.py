@@ -155,8 +155,37 @@ class StreamingToolCall:
     context: Optional[ConversionContext] = None
     call_id: str = ""
     wire_name: str = ""
-    arguments: str = ""
+    _argument_chunks: list[str] = field(default_factory=list, init=False, repr=False)
+    _arguments_cache: Optional[str] = field(default=None, init=False, repr=False)
     _custom_decoder: Optional[CustomToolArgumentDecoder] = field(default=None, init=False, repr=False)
+
+    def __init__(
+        self,
+        source_index: int,
+        context: Optional[ConversionContext] = None,
+        call_id: str = "",
+        wire_name: str = "",
+        arguments: str = "",
+    ) -> None:
+        self.source_index = source_index
+        self.context = context
+        self.call_id = call_id
+        self.wire_name = wire_name
+        self._argument_chunks = [arguments] if arguments else []
+        self._arguments_cache = arguments if arguments else ""
+        self._custom_decoder = None
+
+    @property
+    def arguments(self) -> str:
+        if self._arguments_cache is None:
+            self._arguments_cache = "".join(self._argument_chunks)
+        return self._arguments_cache
+
+    @arguments.setter
+    def arguments(self, value: str) -> None:
+        text = str(value or "")
+        self._argument_chunks = [text] if text else []
+        self._arguments_cache = text
 
     @property
     def name(self) -> str:
@@ -178,7 +207,8 @@ class StreamingToolCall:
     def append_arguments(self, fragment: str) -> str:
         if not fragment:
             return ""
-        self.arguments += fragment
+        self._argument_chunks.append(fragment)
+        self._arguments_cache = None
         if not self.custom:
             return fragment
         return self._decoder().feed(fragment)

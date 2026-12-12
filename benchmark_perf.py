@@ -412,6 +412,181 @@ def bench_concurrent_snapshot():
     }
 
 
+def bench_http_line_wrapper_sse():
+    """Benchmark 9: HTTPResponseLineWrapper SSE readline throughput (500 lines x 200 iters)."""
+    from upstream_client import HTTPResponseLineWrapper
+
+    sse_payload = (
+        b'data: {"id":"chatcmpl_1","choices":[{"delta":{"content":"hello world token"}}]}\n' * 500
+    )
+
+    class _MockRawResp:
+        def __init__(self, data: bytes):
+            self._bio = io.BytesIO(data)
+            self.closed = False
+
+        def read1(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def release_conn(self) -> None:
+            self.closed = True
+
+    times = []
+    for _ in range(200):
+        wrapper = HTTPResponseLineWrapper(_MockRawResp(sse_payload))
+        t0 = time.perf_counter_ns()
+        while wrapper.readline():
+            pass
+        t1 = time.perf_counter_ns()
+        times.append(t1 - t0)
+
+    times.sort()
+    return {
+        "name": "upstream_client.HTTPResponseLineWrapper.readline (500 lines)",
+        "iterations": 200,
+        "total_ms": sum(times) / 1e6,
+        "avg_ns": sum(times) / 200,
+        "p50_ns": times[100],
+        "p95_ns": times[190],
+        "p99_ns": times[198],
+        "min_ns": times[0],
+        "max_ns": times[-1],
+    }
+
+
+def bench_conversion_native_passthrough():
+    """Benchmark 10: Native pass-through prepare_request_conversion (20 msgs + tools, 500 iters)."""
+    from format_adapters import CHAT, prepare_request_conversion
+
+    messages = [{"role": "system", "content": "You are a concise assistant."}]
+    for i in range(19):
+        messages.append({
+            "role": "user" if i % 2 == 0 else "assistant",
+            "content": f"Turn {i}: sample conversation payload for fast path benchmark.",
+        })
+    req = {
+        "model": "gpt-4o",
+        "messages": messages,
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_docs",
+                    "description": "Search docs",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                },
+            }
+        ],
+        "stream": True,
+    }
+
+    # Warm up once
+    prepare_request_conversion(
+        CHAT, CHAT, req, resolve_model=lambda m: m, output_token_field="max_tokens"
+    )
+
+    times = []
+    for _ in range(500):
+        t0 = time.perf_counter_ns()
+        prepare_request_conversion(
+            CHAT, CHAT, req, resolve_model=lambda m: m, output_token_field="max_tokens"
+        )
+        t1 = time.perf_counter_ns()
+        times.append(t1 - t0)
+
+    times.sort()
+    return {
+        "name": "conversion_core native passthrough prepare_request (20 msgs)",
+        "iterations": 500,
+        "total_ms": sum(times) / 1e6,
+        "avg_ns": sum(times) / 500,
+        "p50_ns": times[250],
+        "p95_ns": times[475],
+        "p99_ns": times[495],
+        "min_ns": times[0],
+        "max_ns": times[-1],
+    }
+
+
+def bench_probe_coordinator_parallel():
+    """Benchmark 11: ProbeCoordinator parallel execution across 6 providers (20 ms each)."""
+    import concurrent.futures
+    from probe_coordinator import ProbeCoordinator
+
+    coord = ProbeCoordinator(min_interval_s=0.0)
+    providers = [f"provider-{i}" for i in range(6)]
+
+    def _run_probe(prov: str):
+        return coord.run_auto(("patrol", prov, 0, "m"), lambda: time.sleep(0.02) or True)
+
+    t0 = time.perf_counter_ns()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_run_probe, providers))
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+    executed = sum(1 for ok, _res in results if ok)
+    return {
+        "name": "probe_coordinator.run_auto (6 providers x 20ms parallel)",
+        "providers": len(providers),
+        "executed": executed,
+        "wall_ms": round(elapsed_ms, 2),
+    }
+
+
+def bench_router_inline_ewma():
+    """Benchmark 12: UpstreamRouter inline EWMA report_success + _auto_adjusted_priority (2000 iters)."""
+    from router import Attempt, UpstreamRouter
+
+    cfg = {
+        "routing": {"provider_select": "auto", "max_attempts": 5},
+        "providers": {
+            "fast": {
+                "enabled": True,
+                "priority": 100,
+                "base_url": "https://api.fast.test/v1",
+                "keys": ["sk-fast-0"],
+                "formats": {"chat_completions": True},
+            },
+        },
+        "models": {},
+    }
+    router = UpstreamRouter(cfg)
+    attempt = Attempt(
+        request_id="bench-req",
+        attempt_no=1,
+        provider="fast",
+        key_index=0,
+        key="sk-fast-0",
+        url="https://api.fast.test/v1/chat/completions",
+        headers={},
+        provider_model="gpt-4o",
+        upstream_format="chat_completions",
+    )
+
+    times = []
+    for i in range(2000):
+        t0 = time.perf_counter_ns()
+        router.report_success(attempt, latency_ms=120.0 + (i % 50))
+        router._auto_adjusted_priority("fast", 100)
+        t1 = time.perf_counter_ns()
+        times.append(t1 - t0)
+
+    times.sort()
+    return {
+        "name": "router inline EWMA report_success + auto_priority (2000 iters)",
+        "iterations": 2000,
+        "total_ms": sum(times) / 1e6,
+        "avg_ns": sum(times) / 2000,
+        "p50_ns": times[1000],
+        "p95_ns": times[1900],
+        "p99_ns": times[1980],
+        "min_ns": times[0],
+        "max_ns": times[-1],
+    }
+
+
 # ── 主函数 ──────────────────────────────────────────────────
 
 def main():
@@ -429,6 +604,10 @@ def main():
         ("6. router.iter_attempts (缓存效果)", bench_router_provider_support),
         ("7. history_store.list_requests (连接复用)", bench_history_store_connection),
         ("8. observability.snapshot() 并发", bench_concurrent_snapshot),
+        ("9. HTTPResponseLineWrapper.readline SSE", bench_http_line_wrapper_sse),
+        ("10. conversion_core 原生透传 prepare_request", bench_conversion_native_passthrough),
+        ("11. ProbeCoordinator 多供应商并发探针", bench_probe_coordinator_parallel),
+        ("12. UpstreamRouter 内联 EWMA 自动优先级", bench_router_inline_ewma),
     ]
 
     results = []

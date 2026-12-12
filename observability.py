@@ -96,6 +96,7 @@ class ProxyObservability:
         self._failure_summary_cache: Optional[Dict[str, Any]] = None
         self._provider_activity_version = 0
         self._provider_activity_cache: Dict[tuple, Dict[str, Dict[str, Any]]] = {}
+        self._init_o1_caches_locked()
         # Wall-clock time of the most recent request completion (success or
         # failure).  Used by the idle-health-checker to decide how aggressively
         # to probe providers: right after a request finishes we check more
@@ -124,6 +125,9 @@ class ProxyObservability:
                 self._recent = deque(recent, maxlen=self._recent_limit())
             self._health_probe_events = deque(maxlen=self._health_probe_limit())
             self._failure_summary_cache = None  # Invalidate after restore
+            self._counters_version += 1
+            self._counters_cache = None
+            self._rebuild_o1_caches_locked()
             self._invalidate_provider_activity_locked()
 
     def _recent_limit(self) -> int:
@@ -199,6 +203,9 @@ class ProxyObservability:
             self._active = active
             self._started_at = started_at
             self._last_request_finished_at = last_request_finished_at
+            self._counters_version += 1
+            self._counters_cache = None
+            self._rebuild_o1_caches_locked()
             self._invalidate_provider_activity_locked()
 
     def reset(self) -> None:
@@ -210,7 +217,146 @@ class ProxyObservability:
             self._counters = self._new_counters()
             self._last_request_finished_at = 0.0
             self._first_event_stats_cache.clear()
+            self._failure_summary_cache = None
+            self._counters_version += 1
+            self._counters_cache = None
+            self._init_o1_caches_locked()
             self._invalidate_provider_activity_locked()
+
+    def _init_o1_caches_locked(self) -> None:
+        if not hasattr(self, "_counters_version"):
+            self._counters_version: int = 0
+        if not hasattr(self, "_counters_cache_ver"):
+            self._counters_cache_ver: int = -1
+        if not hasattr(self, "_counters_cache"):
+            self._counters_cache: Optional[Dict[str, Any]] = None
+        self._recent_seq: int = 0
+        self._latest_success_by_provider: Dict[str, Tuple[int, str]] = {}
+        self._latest_success_by_key: Dict[Tuple[str, int], Tuple[int, str]] = {}
+        self._latest_success_global: Optional[Tuple[int, str]] = None
+        self._recent_real_success_ts: Dict[Tuple[str, str], Tuple[int, float]] = {}
+        self._first_event_ring: Dict[Tuple[str, str, str], deque] = {}
+        self._o1_recent_sig: Tuple[int, Optional[int]] = (
+            len(self._recent),
+            id(self._recent[0]) if self._recent else None,
+        )
+
+    def _sync_o1_caches_locked(self) -> None:
+        sig = (len(self._recent), id(self._recent[0]) if self._recent else None)
+        if sig != self._o1_recent_sig:
+            self._rebuild_o1_caches_locked()
+            self._provider_activity_version += 1
+            self._counters_version += 1
+            self._provider_activity_cache.clear()
+
+    def _rebuild_o1_caches_locked(self) -> None:
+        self._init_o1_caches_locked()
+        for item in reversed(self._recent):
+            self._recent_seq += 1
+            self._record_o1_item_locked(item, self._recent_seq)
+        self._o1_recent_sig = (
+            len(self._recent),
+            id(self._recent[0]) if self._recent else None,
+        )
+
+    def _record_o1_item_locked(self, item: Dict[str, Any], seq: int) -> None:
+        status_code = int(item.get("status_code") or 0)
+        request_model = str(item.get("model") or "").strip()
+        request_profile = str(item.get("request_profile") or "plain")
+        is_real_success = (
+            status_code < 400
+            and str(item.get("endpoint") or "") != "key_test"
+        )
+        finished_at = float(item.get("finished_at") or 0)
+        attempts = item.get("attempts") or ()
+
+        # _first_event_ring keeps newest requests first, attempts in order.
+        ring_len = max(64, self._recent_limit())
+        for attempt in reversed(attempts):
+            prov = str(attempt.get("provider") or "")
+            fe_key = (prov, request_model, request_profile)
+            dq = self._first_event_ring.get(fe_key)
+            if dq is None:
+                if len(self._first_event_ring) >= 1024:
+                    oldest_key = next(iter(self._first_event_ring))
+                    self._first_event_ring.pop(oldest_key, None)
+                dq = deque(maxlen=ring_len)
+                self._first_event_ring[fe_key] = dq
+            dq.appendleft(
+                (
+                    seq,
+                    str(attempt.get("outcome") or ""),
+                    str(attempt.get("error_type") or ""),
+                    max(0, int(attempt.get("duration_ms") or 0)),
+                    int(attempt.get("first_event_ms") or 0),
+                )
+            )
+
+        if status_code >= 400:
+            return
+        for attempt in reversed(attempts):
+            if str(attempt.get("outcome") or "") != "success":
+                continue
+            prov = str(attempt.get("provider") or "")
+            if not prov:
+                continue
+            prov_model = str(attempt.get("provider_model") or "").strip()
+            chosen_model = prov_model or request_model
+            if chosen_model:
+                self._latest_success_by_provider[prov] = (seq, chosen_model)
+                if self._latest_success_global is None or self._latest_success_global[0] < seq:
+                    self._latest_success_global = (seq, chosen_model)
+                try:
+                    k_idx = int(attempt.get("key_index"))
+                except (TypeError, ValueError):
+                    k_idx = -1
+                if k_idx >= 0:
+                    self._latest_success_by_key[(prov, k_idx)] = (seq, chosen_model)
+            if is_real_success:
+                self._recent_real_success_ts[(prov, "")] = (seq, finished_at)
+                if prov_model:
+                    self._recent_real_success_ts[(prov, prov_model)] = (seq, finished_at)
+                if request_model and request_model != prov_model:
+                    self._recent_real_success_ts[(prov, request_model)] = (seq, finished_at)
+
+    @staticmethod
+    def _clone_counters_fast(counters: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "requests_total": counters["requests_total"],
+            "requests_success": counters["requests_success"],
+            "requests_failed": counters["requests_failed"],
+            "requests_in_flight": counters["requests_in_flight"],
+            "attempts_total": counters["attempts_total"],
+            "attempts_success": counters["attempts_success"],
+            "attempts_failed": counters["attempts_failed"],
+            "by_client_format": dict(counters["by_client_format"]),
+            "by_endpoint": dict(counters["by_endpoint"]),
+            "by_model": dict(counters["by_model"]),
+            "by_provider": {
+                k: {
+                    "attempts": v["attempts"],
+                    "success": v["success"],
+                    "failed": v["failed"],
+                    "by_upstream_format": dict(v.get("by_upstream_format") or {}),
+                    "usage": dict(v.get("usage") or {}),
+                }
+                for k, v in counters["by_provider"].items()
+            },
+            "by_status": dict(counters["by_status"]),
+            "by_attempt_http_status": dict(counters["by_attempt_http_status"]),
+            "by_error_type": dict(counters["by_error_type"]),
+            "by_failure_reason": dict(counters["by_failure_reason"]),
+            "usage": dict(counters["usage"]),
+            "by_model_usage": {k: dict(v) for k, v in counters["by_model_usage"].items()},
+        }
+
+    def _get_derived_counters_locked(self) -> Dict[str, Any]:
+        if self._counters_cache is None or self._counters_cache_ver != self._counters_version:
+            self._counters_cache = self._with_derived_counters(
+                self._clone_counters_fast(self._counters)
+            )
+            self._counters_cache_ver = self._counters_version
+        return dict(self._counters_cache)
 
     def first_event_latency_stats(
         self,
@@ -226,26 +372,21 @@ class ProxyObservability:
             cached = self._first_event_stats_cache.get(key)
             if cached and now - float(cached[0]) < 60.0:
                 return dict(cached[1])
-            recent = list(self._recent)
+            self._sync_o1_caches_locked()
+            min_seq = self._recent_seq - len(self._recent) + 1
+            ring = list(self._first_event_ring.get(key) or ())
 
         values = []
         recent_timeouts = []
         matching_attempts = 0
-        for request in recent:
-            if str(request.get("model") or "") != key[1]:
-                continue
-            if str(request.get("request_profile") or "plain") != key[2]:
-                continue
-            for attempt in request.get("attempts") or []:
-                if str(attempt.get("provider") or "") != key[0]:
-                    continue
-                if matching_attempts < 20 and str(attempt.get("error_type") or "") == "first_event_timeout":
-                    recent_timeouts.append(max(0, int(attempt.get("duration_ms") or 0)))
-                matching_attempts += 1
-                if str(attempt.get("outcome") or "") == "success":
-                    latency = int(attempt.get("first_event_ms") or 0)
-                    if latency > 0:
-                        values.append(latency)
+        for seq, outcome, error_type, duration_ms, first_event_ms in ring:
+            if seq < min_seq:
+                break
+            if matching_attempts < 20 and error_type == "first_event_timeout":
+                recent_timeouts.append(duration_ms)
+            matching_attempts += 1
+            if outcome == "success" and first_event_ms > 0:
+                values.append(first_event_ms)
 
         stats = None
         if len(values) < max(1, int(min_samples or 20)):
@@ -271,6 +412,9 @@ class ProxyObservability:
             ),
         }
         with self._lock:
+            if len(self._first_event_stats_cache) >= 1024 and key not in self._first_event_stats_cache:
+                oldest_key = next(iter(self._first_event_stats_cache))
+                self._first_event_stats_cache.pop(oldest_key, None)
             self._first_event_stats_cache[key] = (now, normalized)
         return dict(normalized)
 
@@ -342,6 +486,10 @@ class ProxyObservability:
             self._recent = deque(maxlen=self._recent_limit())
             self._counters = self._new_counters()
             self._counters["requests_in_flight"] = active_count
+            self._counters_version += 1
+            self._counters_cache = None
+            self._failure_summary_cache = None
+            self._init_o1_caches_locked()
             self._invalidate_provider_activity_locked()
         return {
             "memory": {
@@ -428,6 +576,7 @@ class ProxyObservability:
             self._inc_dict(self._counters["by_client_format"], client_format or "unknown")
             self._inc_dict(self._counters["by_endpoint"], endpoint or "unknown")
             self._inc_dict(self._counters["by_model"], model or "")
+            self._counters_version += 1
             self._active[request_id] = {
                 "request_id": request_id,
                 "client_format": client_format or "unknown",
@@ -529,15 +678,19 @@ class ProxyObservability:
         if parameter_adaptations:
             item["parameter_adaptations"] = copy.deepcopy(parameter_adaptations)
         usage_totals = normalize_usage(usage)
-        priced = price_usage(
-            self.cfg,
-            provider,
-            provider_model,
-            usage_totals,
-            resolve_missing=self._pricing.enabled,
-        )
-        cost_usd = safe_float(priced.get("cost_usd"))
-        if has_usage(usage_totals):
+        if (
+            usage_totals["input_tokens"] > 0
+            or usage_totals["output_tokens"] > 0
+            or usage_totals["total_tokens"] > 0
+        ):
+            priced = price_usage(
+                self.cfg,
+                provider,
+                provider_model,
+                usage_totals,
+                resolve_missing=self._pricing.enabled,
+            )
+            cost_usd = safe_float(priced.get("cost_usd"))
             item["usage"] = usage_totals
             for key in empty_usage():
                 item[key] = usage_totals[key]
@@ -564,7 +717,11 @@ class ProxyObservability:
             prov["attempts"] += 1
             if outcome == "success":
                 prov["success"] += 1
-                if has_usage(usage_totals):
+                if (
+                    usage_totals["input_tokens"] > 0
+                    or usage_totals["output_tokens"] > 0
+                    or usage_totals["total_tokens"] > 0
+                ):
                     add_usage_totals(prov["usage"], usage_totals, cost_usd=cost_usd)
             else:
                 prov["failed"] += 1
@@ -575,6 +732,7 @@ class ProxyObservability:
                 if http_status is not None:
                     self._inc_dict(self._counters["by_attempt_http_status"], str(int(http_status)))
             self._inc_dict(prov["by_upstream_format"], upstream_format)
+            self._counters_version += 1
 
             active = self._active.get(request_id)
             if active is not None:
@@ -711,115 +869,123 @@ class ProxyObservability:
                 self._counters["requests_success"] += 1
             else:
                 self._counters["requests_failed"] += 1
+            self._counters_version += 1
 
-            if active is None:
-                # No matching record_request_start. The row is then a stub: its
-                # duration/attempts/trace are unknown rather than zero, so mark
-                # it instead of presenting it as a normal request (a reset or a
-                # start/end lifecycle mismatch would otherwise look like
-                # "0ms, 0 attempts, unknown endpoint" with a real provider error).
-                active = {"request_id": request_id, "started_at": now, "attempts": [], "synthetic": True}
-            duration_ms = int((now - float(active.get("started_at") or now)) * 1000)
-            for attempt_item in active.get("attempts") or []:
-                if str(attempt_item.get("cost_status") or "") != "pending":
-                    continue
-                snapshot = self._pricing.local_snapshot(
-                    str(attempt_item.get("provider") or ""),
-                    str(attempt_item.get("provider_model") or ""),
-                )
-                if not snapshot:
-                    continue
-                refreshed = price_usage(
-                    self.cfg,
-                    str(attempt_item.get("provider") or ""),
-                    str(attempt_item.get("provider_model") or ""),
-                    attempt_item.get("usage") or attempt_item,
-                    resolve_missing=False,
-                )
-                attempt_item["cost_usd"] = safe_float(refreshed.get("cost_usd"))
-                attempt_item["cost_status"] = str(refreshed.get("cost_status") or "unpriced")
-                attempt_item["pricing_source"] = str(refreshed.get("pricing_source") or "")
-                attempt_item["pricing_snapshot"] = snapshot
-            usage_totals = normalize_usage(usage)
-            cost_total = safe_float(cost_usd)
-            if not has_usage(usage_totals):
-                usage_totals, cost_total = aggregate_attempt_usage(active.get("attempts") or [])
-            cost_status, pricing_source, pricing_snapshot = aggregate_attempt_pricing(active.get("attempts") or [])
-            recent_item = {
-                "request_id": request_id,
-                "client_format": active.get("client_format", "unknown"),
-                "endpoint": active.get("endpoint", "unknown"),
-                "model": active.get("model", ""),
-                "stream": bool(active.get("stream", False)),
-                "path": active.get("path", ""),
-                "client_ip": active.get("client_ip", ""),
-                "client_ip_source": active.get("client_ip_source", ""),
-                "user_agent": active.get("user_agent", ""),
-                "request_bytes": max(0, int(active.get("request_bytes") or 0)),
-                "request_profile": active.get("request_profile", ""),
-                "reasoning_effort": active.get("reasoning_effort", ""),
-                "client_key_id": int(active.get("client_key_id") or 0),
-                "client_key_name": str(active.get("client_key_name") or ""),
-                "client_key_masked": str(active.get("client_key_masked") or ""),
-                "status_code": int(status_code or 0),
-                "duration_ms": max(0, duration_ms),
-                "first_byte_ms": max(0, int(active.get("first_byte_ms") or 0)),
-                "attempts": list(active.get("attempts") or []),
-                "finished_at": int(now),
-            }
-            if active.get("synthetic"):
-                recent_item["synthetic"] = True
-            trace = active.get("_routing_trace")
-            if trace is not None and callable(getattr(trace, "snapshot", None)):
-                recent_item["routing_trace"] = trace.snapshot()
-            if has_usage(usage_totals):
-                recent_item["usage"] = usage_totals
-                for key in empty_usage():
-                    recent_item[key] = usage_totals[key]
-                recent_item["cost_usd"] = round(cost_total, 10)
-                recent_item["cost_status"] = cost_status
-                recent_item["pricing_source"] = pricing_source
-                if pricing_snapshot:
-                    recent_item["pricing_snapshot"] = pricing_snapshot
+        if active is None:
+            # No matching record_request_start. The row is then a stub: its
+            # duration/attempts/trace are unknown rather than zero, so mark
+            # it instead of presenting it as a normal request (a reset or a
+            # start/end lifecycle mismatch would otherwise look like
+            # "0ms, 0 attempts, unknown endpoint" with a real provider error).
+            active = {"request_id": request_id, "started_at": now, "attempts": [], "synthetic": True}
+        duration_ms = int((now - float(active.get("started_at") or now)) * 1000)
+        attempts_list = active.get("attempts") or []
+        for attempt_item in attempts_list:
+            if str(attempt_item.get("cost_status") or "") != "pending":
+                continue
+            snapshot = self._pricing.local_snapshot(
+                str(attempt_item.get("provider") or ""),
+                str(attempt_item.get("provider_model") or ""),
+            )
+            if not snapshot:
+                continue
+            refreshed = price_usage(
+                self.cfg,
+                str(attempt_item.get("provider") or ""),
+                str(attempt_item.get("provider_model") or ""),
+                attempt_item.get("usage") or attempt_item,
+                resolve_missing=False,
+            )
+            attempt_item["cost_usd"] = safe_float(refreshed.get("cost_usd"))
+            attempt_item["cost_status"] = str(refreshed.get("cost_status") or "unpriced")
+            attempt_item["pricing_source"] = str(refreshed.get("pricing_source") or "")
+            attempt_item["pricing_snapshot"] = snapshot
+        usage_totals = normalize_usage(usage)
+        cost_total = safe_float(cost_usd)
+        has_req_usage = (
+            usage_totals["input_tokens"] > 0
+            or usage_totals["output_tokens"] > 0
+            or usage_totals["total_tokens"] > 0
+        )
+        if not has_req_usage:
+            usage_totals, cost_total = aggregate_attempt_usage(attempts_list)
+            has_req_usage = (
+                usage_totals["input_tokens"] > 0
+                or usage_totals["output_tokens"] > 0
+                or usage_totals["total_tokens"] > 0
+            )
+        cost_status, pricing_source, pricing_snapshot = aggregate_attempt_pricing(attempts_list)
+        recent_item = {
+            "request_id": request_id,
+            "client_format": active.get("client_format", "unknown"),
+            "endpoint": active.get("endpoint", "unknown"),
+            "model": active.get("model", ""),
+            "stream": bool(active.get("stream", False)),
+            "path": active.get("path", ""),
+            "client_ip": active.get("client_ip", ""),
+            "client_ip_source": active.get("client_ip_source", ""),
+            "user_agent": active.get("user_agent", ""),
+            "request_bytes": max(0, int(active.get("request_bytes") or 0)),
+            "request_profile": active.get("request_profile", ""),
+            "reasoning_effort": active.get("reasoning_effort", ""),
+            "client_key_id": int(active.get("client_key_id") or 0),
+            "client_key_name": str(active.get("client_key_name") or ""),
+            "client_key_masked": str(active.get("client_key_masked") or ""),
+            "status_code": int(status_code or 0),
+            "duration_ms": max(0, duration_ms),
+            "first_byte_ms": max(0, int(active.get("first_byte_ms") or 0)),
+            "attempts": list(attempts_list),
+            "finished_at": int(now),
+        }
+        if active.get("synthetic"):
+            recent_item["synthetic"] = True
+        trace = active.get("_routing_trace")
+        if trace is not None and callable(getattr(trace, "snapshot", None)):
+            recent_item["routing_trace"] = trace.snapshot()
+        if has_req_usage:
+            recent_item["usage"] = usage_totals
+            for key in empty_usage():
+                recent_item[key] = usage_totals[key]
+            recent_item["cost_usd"] = round(cost_total, 10)
+            recent_item["cost_status"] = cost_status
+            recent_item["pricing_source"] = pricing_source
+            if pricing_snapshot:
+                recent_item["pricing_snapshot"] = pricing_snapshot
+        if error:
+            recent_item["error"] = str(error)[:500]
+        is_admin_probe = (
+            str(active.get("client_format") or "") == "admin_probe"
+            or str(active.get("endpoint") or "") == "key_test"
+        )
+        profile_key = str(active.get("request_profile") or "plain")
+        model_key = str(active.get("model") or "")
+        with self._lock:
+            if has_req_usage:
                 add_usage_totals(self._counters["usage"], usage_totals, cost_usd=cost_total)
                 model_usage = self._counters["by_model_usage"].setdefault(
-                    str(active.get("model") or ""),
+                    model_key,
                     empty_usage_with_cost(),
                 )
                 add_usage_totals(model_usage, usage_totals, cost_usd=cost_total)
-            if error:
-                recent_item["error"] = str(error)[:500]
+                self._counters_version += 1
+            self._sync_o1_caches_locked()
             self._recent.appendleft(recent_item)
-            # Invalidate only the (provider, model, profile) keys this request
-            # could have changed. A full clear() made the 60s TTL pointless —
-            # under continuous traffic the cache was wiped on every request,
-            # so low-sample models fell back to the SQLite aggregate query on
-            # every stream open.
+            self._recent_seq += 1
+            self._record_o1_item_locked(recent_item, self._recent_seq)
+            self._o1_recent_sig = (
+                len(self._recent),
+                id(self._recent[0]) if self._recent else None,
+            )
             if self._first_event_stats_cache:
-                profile_key = str(active.get("request_profile") or "plain")
-                model_key = str(active.get("model") or "")
-                for attempt_item in active.get("attempts") or []:
+                for attempt_item in attempts_list:
                     self._first_event_stats_cache.pop(
                         (str(attempt_item.get("provider") or ""), model_key, profile_key),
                         None,
                     )
             self._failure_summary_cache = None  # Invalidate cache
             self._invalidate_provider_activity_locked()
-            # admin_probe (manual key test) requests must NOT refresh the
-            # idle health checker's "last request finished" timestamp — they
-            # are diagnostic probes, not real user traffic.  Without this
-            # guard, clicking "Test" on a provider key resets the idle tier
-            # to "recent" (30s), defeating the adaptive cadence.
-            is_admin_probe = (
-                str(active.get("client_format") or "") == "admin_probe"
-                or str(active.get("endpoint") or "") == "key_test"
-            )
             if not is_admin_probe:
                 self._last_request_finished_at = now
-                # If this observability was migrated (config hot-swap), propagate
-                # the timestamp to the new instance so the idle health checker
-                # sees the correct last-request time even when record_request_end
-                # is called on the OLD observability by an in-flight request.
                 _migrated = getattr(self, "_migrated_to", None)
                 if _migrated is not None and _migrated is not self:
                     with _migrated._lock:
@@ -850,17 +1016,16 @@ class ProxyObservability:
         # mutate one of them while _with_derived_counters() iterated it
         # outside the lock → "dictionary changed size during iteration".
         with self._lock:
-            counters = copy.deepcopy(self._counters)
+            processed_counters = self._get_derived_counters_locked()
             recent = list(self._recent)
-            active = list(self._active.values())
+            active = list(self._active.values()) if self._active else []
             cached_failure = self._failure_summary_cache
 
-        processed_counters = self._with_derived_counters(counters)
         failure_summary = cached_failure if cached_failure is not None else self._failure_summary_from_requests(recent)
         if cached_failure is None:
             with self._lock:
                 self._failure_summary_cache = failure_summary
-        active_requests = self._build_active_requests(active)
+        active_requests = self._build_active_requests(active) if active else []
 
         return {
             "started_at": int(self._started_at),
@@ -880,17 +1045,16 @@ class ProxyObservability:
         and drive every dashboard view.
         """
         with self._lock:
-            counters = dict(self._counters)
-            recent = list(self._recent)
-            active = list(self._active.values())
+            processed_counters = self._get_derived_counters_locked()
             cached_failure = self._failure_summary_cache
+            recent = list(self._recent) if cached_failure is None else None
+            active = list(self._active.values()) if self._active else []
 
-        processed_counters = self._with_derived_counters(counters)
         failure_summary = cached_failure if cached_failure is not None else self._failure_summary_from_requests(recent)
         if cached_failure is None:
             with self._lock:
                 self._failure_summary_cache = failure_summary
-        active_requests = self._build_active_requests(active)
+        active_requests = self._build_active_requests(active) if active else []
 
         return {
             "started_at": int(self._started_at),
@@ -998,23 +1162,10 @@ class ProxyObservability:
         if not name:
             return None
         with self._lock:
-            recent = list(self._recent)
-        for item in recent:
-            if int(item.get("status_code") or 0) >= 400:
-                continue
-            request_model = str(item.get("model") or "").strip()
-            for attempt in item.get("attempts") or []:
-                if str(attempt.get("provider") or "") != name:
-                    continue
-                if str(attempt.get("outcome") or "") != "success":
-                    continue
-                provider_model = str(attempt.get("provider_model") or "").strip()
-                # Prefer the provider-specific model name for probing — the
-                # client-facing model alias (e.g. "client-model") may not be
-                # recognised by _build_attempt_details → resolve_provider_model,
-                # causing 404s.  The provider_model is the actual model name
-                # that succeeded on the upstream, so it is always valid.
-                return provider_model or request_model or None
+            self._sync_o1_caches_locked()
+            entry = self._latest_success_by_provider.get(name)
+            if entry is not None and entry[0] >= self._recent_seq - len(self._recent) + 1:
+                return entry[1]
         return None
 
     def latest_successful_model_for_key(self, provider: str, key_index: int) -> Optional[str]:
@@ -1034,24 +1185,10 @@ class ProxyObservability:
         if not name or index < 0:
             return None
         with self._lock:
-            recent = list(self._recent)
-        for item in recent:
-            if int(item.get("status_code") or 0) >= 400:
-                continue
-            request_model = str(item.get("model") or "").strip()
-            for attempt in item.get("attempts") or []:
-                if str(attempt.get("provider") or "") != name:
-                    continue
-                try:
-                    attempt_key_index = int(attempt.get("key_index"))
-                except (TypeError, ValueError):
-                    continue
-                if attempt_key_index != index:
-                    continue
-                if str(attempt.get("outcome") or "") != "success":
-                    continue
-                provider_model = str(attempt.get("provider_model") or "").strip()
-                return provider_model or request_model or None
+            self._sync_o1_caches_locked()
+            entry = self._latest_success_by_key.get((name, index))
+            if entry is not None and entry[0] >= self._recent_seq - len(self._recent) + 1:
+                return entry[1]
         return None
 
     def latest_successful_model_global(self) -> Optional[str]:
@@ -1063,37 +1200,24 @@ class ProxyObservability:
         and taking the last non-None result, which ignores temporal ordering.
         """
         with self._lock:
-            recent = list(self._recent)
-        for item in recent:
-            if int(item.get("status_code") or 0) >= 400:
-                continue
-            for attempt in item.get("attempts") or []:
-                if str(attempt.get("outcome") or "") != "success":
-                    continue
-                provider_model = str(attempt.get("provider_model") or "").strip()
-                request_model = str(item.get("model") or "").strip()
-                return provider_model or request_model or None
+            self._sync_o1_caches_locked()
+            entry = self._latest_success_global
+            if entry is not None and entry[0] >= self._recent_seq - len(self._recent) + 1:
+                return entry[1]
         return None
 
     def recent_real_success_at(self, provider: str, model: str = "") -> float:
         provider = str(provider or "")
         model = str(model or "").strip()
         with self._lock:
-            recent = list(self._recent)
-        for item in recent:
-            if str(item.get("endpoint") or "") == "key_test" or int(item.get("status_code") or 0) >= 400:
-                continue
-            for attempt in item.get("attempts") or []:
-                if str(attempt.get("provider") or "") != provider or str(attempt.get("outcome") or "") != "success":
-                    continue
-                attempt_model = str(attempt.get("provider_model") or item.get("model") or "").strip()
-                if model and model not in (attempt_model, str(item.get("model") or "").strip()):
-                    continue
-                return float(item.get("finished_at") or 0)
+            self._sync_o1_caches_locked()
+            entry = self._recent_real_success_ts.get((provider, model))
+            if entry is not None and entry[0] >= self._recent_seq - len(self._recent) + 1:
+                return entry[1]
         return 0.0
 
     def provider_activity_summary(
-        self, limit: int = 60, include_events: bool = False
+        self, limit: int = 60, include_events: bool = False, include_probes: bool = True
     ) -> Dict[str, Dict[str, Any]]:
         """Aggregate per-provider recent activity in a single pass.
 
@@ -1114,27 +1238,34 @@ class ProxyObservability:
         except Exception:
             limit = 60
         with self._lock:
-            cache_key = (self._provider_activity_version, limit, bool(include_events))
+            self._sync_o1_caches_locked()
+            cache_key = (
+                self._provider_activity_version,
+                limit,
+                bool(include_events),
+                bool(include_probes),
+            )
             cached = self._provider_activity_cache.get(cache_key)
             if cached is not None:
                 return cached
             version = self._provider_activity_version
             recent = list(self._recent)  # Reference, don't copy
-            probe_events = list(self._health_probe_events)
+            probe_events = list(self._health_probe_events) if include_probes else ()
         summary = self._provider_activity_from_recent(recent, limit, include_events=include_events)
-        cutoff = int(time.time()) - 86400
-        history = getattr(self, "_history", None)
-        durable_counts = None
-        durable_latest = None
-        if history is not None:
-            durable_counts = history.probe_event_counts(cutoff)
-            durable_latest = history.latest_probe_events(cutoff)
-        self._merge_health_probe_summary(
-            summary, probe_events, limit,
-            include_events=include_events,
-            durable_counts=durable_counts,
-            durable_latest=durable_latest,
-        )
+        if include_probes:
+            cutoff = int(time.time()) - 86400
+            history = getattr(self, "_history", None)
+            durable_counts = None
+            durable_latest = None
+            if history is not None:
+                durable_counts = history.probe_event_counts(cutoff)
+                durable_latest = history.latest_probe_events(cutoff)
+            self._merge_health_probe_summary(
+                summary, probe_events, limit,
+                include_events=include_events,
+                durable_counts=durable_counts,
+                durable_latest=durable_latest,
+            )
         with self._lock:
             if version == self._provider_activity_version:
                 self._provider_activity_cache[cache_key] = summary
@@ -1158,7 +1289,9 @@ class ProxyObservability:
 
         Returns ``{"providers": {name: {score, grade, ...}}, "overall": int}``.
         """
-        activity = self.provider_activity_summary(limit=60, include_events=False)
+        activity = self.provider_activity_summary(
+            limit=60, include_events=False, include_probes=False
+        )
         providers_state = {}
         if router_snapshot and isinstance(router_snapshot.get("providers"), dict):
             providers_state = router_snapshot["providers"]
@@ -1329,8 +1462,11 @@ class ProxyObservability:
             durable_provider_latest = (durable_latest or {}).get(provider) or {}
             # Merge the durable (SQLite) event list into the per-provider
             # window so the drawer shows deque-fresh plus deque-evicted rows.
+            seen_sigs = {cls._probe_event_signature(kept) for kept in clipped}
             for event in (durable_events or {}).get(provider) or []:
-                if all(cls._probe_event_signature(event) != cls._probe_event_signature(kept) for kept in clipped):
+                sig = cls._probe_event_signature(event)
+                if sig not in seen_sigs:
+                    seen_sigs.add(sig)
                     clipped.append(event)
             clipped.sort(key=lambda item: int(item.get("ts") or 0), reverse=True)
             clipped = clipped[:limit]

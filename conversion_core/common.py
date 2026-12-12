@@ -136,13 +136,16 @@ def unwrap_custom_tool_arguments(value: Any) -> str:
     return value
 
 
+_TOOL_BAD_CHARS_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
 def sanitize_tool_name(name: str, used: Optional[set[str]] = None) -> str:
     raw = str(name or "")
     if TOOL_NAME_RE.fullmatch(raw) and (used is None or raw not in used):
         if used is not None:
             used.add(raw)
         return raw
-    base = re.sub(r"[^a-zA-Z0-9_-]", "_", raw).strip("_") or "tool"
+    base = _TOOL_BAD_CHARS_RE.sub("_", raw).strip("_") or "tool"
     base = base[:128]
     candidate = base
     if used is not None and candidate in used:

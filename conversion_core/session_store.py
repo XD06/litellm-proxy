@@ -59,6 +59,8 @@ class ResponsesSessionStore:
                         ON response_sessions(parent_response_id);
                     CREATE INDEX IF NOT EXISTS idx_response_sessions_expiry
                         ON response_sessions(expires_at, created_at);
+                    CREATE INDEX IF NOT EXISTS idx_response_sessions_created_at
+                        ON response_sessions(created_at, response_id);
                     """
                 )
                 self._prune_locked(conn)

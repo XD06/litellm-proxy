@@ -60,6 +60,7 @@ class RequestHistoryStore:
         self._write_failures = 0
         self._last_prune_time = 0.0
         self._last_statistics_backfill_time = 0.0
+        self._backfill_idle = False
         self._statistics_sequence_lock = threading.Lock()
         self._statistics_sequence = 0
         self._statistics_clear_sequence = 0
@@ -90,10 +91,12 @@ class RequestHistoryStore:
         except Exception:
             return 30
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, ping: bool = True) -> sqlite3.Connection:
         """Get a SQLite connection from the pool or create a new one."""
         try:
             conn = self._connection_pool.get_nowait()
+            if not ping:
+                return conn
             # Verify the connection is still alive
             try:
                 conn.execute("SELECT 1").fetchone()
@@ -114,6 +117,9 @@ class RequestHistoryStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA busy_timeout=10000")
         return conn
     
     def _return_connection(self, conn: sqlite3.Connection) -> None:
@@ -147,6 +153,18 @@ class RequestHistoryStore:
             conn.commit()
         except Exception:
             conn.rollback()
+            raise
+        finally:
+            self._return_connection(conn)
+
+    @contextmanager
+    def _read_connection(self):
+        conn = self._connect(ping=False)
+        try:
+            yield conn
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
             self._return_connection(conn)
@@ -200,9 +218,10 @@ class RequestHistoryStore:
     def _write_loop(self) -> None:
         while True:
             try:
-                item = self._queue.get(timeout=0.25)
+                item = self._queue.get(timeout=5.0 if self._backfill_idle else 0.25)
             except queue.Empty:
-                self._backfill_statistics_batch()
+                if not self._backfill_idle:
+                    self._backfill_statistics_batch()
                 if not self._writer_running:
                     return
                 continue
@@ -269,6 +288,8 @@ class RequestHistoryStore:
     ) -> Dict[str, Any]:
         if not self.enabled or not self._usage_statistics.enabled:
             return {"processed": 0, "complete": True}
+        if not force and self._backfill_idle:
+            return {"processed": 0, "complete": True}
         now = time.time()
         if not force and now - self._last_statistics_backfill_time < 0.5:
             return {"processed": 0, "complete": False}
@@ -276,7 +297,12 @@ class RequestHistoryStore:
         try:
             with self._lock:
                 with self._connection() as conn:
-                    return self._usage_statistics.backfill_batch(conn, limit=limit)
+                    result = self._usage_statistics.backfill_batch(conn, limit=limit)
+            if isinstance(result, dict) and result.get("complete") and int(result.get("processed") or 0) == 0:
+                self._backfill_idle = True
+            else:
+                self._backfill_idle = False
+            return result
         except Exception:
             return {"processed": 0, "complete": False}
 
@@ -388,9 +414,11 @@ class RequestHistoryStore:
             );
 
             CREATE INDEX IF NOT EXISTS idx_requests_finished_at ON requests(finished_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_requests_finished_id ON requests(finished_at DESC, request_id DESC);
             CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
             CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model);
             CREATE INDEX IF NOT EXISTS idx_attempts_provider ON attempts(provider);
+            CREATE INDEX IF NOT EXISTS idx_attempts_provider_request ON attempts(provider, request_id);
             CREATE INDEX IF NOT EXISTS idx_attempts_upstream_format ON attempts(upstream_format);
             CREATE INDEX IF NOT EXISTS idx_attempts_error_type ON attempts(error_type);
             CREATE INDEX IF NOT EXISTS idx_attempts_reason ON attempts(reason);
@@ -483,6 +511,22 @@ class RequestHistoryStore:
                 "state_action": "TEXT NOT NULL DEFAULT ''",
                 "conversion_details": "TEXT NOT NULL DEFAULT ''",
             },
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_finished_id "
+            "ON requests(finished_at DESC, request_id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_attempts_provider_request "
+            "ON attempts(provider, request_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_requests_model_profile_finished "
+            "ON requests(model, request_profile, finished_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_attempts_cost_lookup "
+            "ON attempts(cost_status, provider, provider_model)"
         )
 
     @staticmethod
@@ -623,7 +667,7 @@ class RequestHistoryStore:
             return None
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     SELECT provider, idle_tier, COUNT(*) AS n
@@ -655,7 +699,7 @@ class RequestHistoryStore:
             return None
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     WITH ranked AS (
@@ -692,7 +736,7 @@ class RequestHistoryStore:
         try:
             self._ensure_ready()
             limit = max(1, min(200, int(limit)))
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     SELECT * FROM probe_events
@@ -724,6 +768,12 @@ class RequestHistoryStore:
         started_at = int(item.get("started_at") or max(0, finished_at - max(0, duration_ms // 1000)))
         usage_totals = normalize_usage(item.get("usage") or item)
         cost_usd = safe_float(item.get("cost_usd"))
+        client_format = str(item.get("client_format") or "unknown")
+        endpoint = str(item.get("endpoint") or "unknown")
+        model_name = str(item.get("model") or "")
+        request_profile = str(item.get("request_profile") or "")[:64]
+        clamped_duration = max(0, duration_ms)
+        clamped_first_byte = max(0, first_byte_ms)
         conn.execute(
             """
             INSERT OR REPLACE INTO requests (
@@ -739,15 +789,15 @@ class RequestHistoryStore:
             """,
             (
                 request_id,
-                str(item.get("client_format") or "unknown"),
-                str(item.get("endpoint") or "unknown"),
-                str(item.get("model") or ""),
+                client_format,
+                endpoint,
+                model_name,
                 1 if item.get("stream") else 0,
                 str(item.get("path") or ""),
                 status_code,
                 status,
-                max(0, duration_ms),
-                max(0, first_byte_ms),
+                clamped_duration,
+                clamped_first_byte,
                 usage_totals["input_tokens"],
                 usage_totals["uncached_input_tokens"],
                 usage_totals["cached_input_tokens"],
@@ -766,7 +816,7 @@ class RequestHistoryStore:
                 str(item.get("client_key_name") or "")[:80],
                 str(item.get("client_key_masked") or "")[:64],
                 max(0, int(item.get("request_bytes") or 0)),
-                str(item.get("request_profile") or "")[:64],
+                request_profile,
                 str(item.get("reasoning_effort") or "")[:32],
                 started_at,
                 finished_at,
@@ -776,17 +826,49 @@ class RequestHistoryStore:
             ),
         )
         conn.execute("DELETE FROM attempts WHERE request_id = ?", (request_id,))
-        for attempt in item.get("attempts") or []:
-            self._insert_attempt(conn, request_id, attempt)
+        attempts_in = item.get("attempts") or []
         sequence = _safe_statistics_int(item.get("_statistics_sequence"))
         with self._statistics_sequence_lock:
             eligible = sequence > self._statistics_clear_sequence
-        if eligible:
-            self._reconcile_usage_statistics_safely(
-                conn, request_id, live_write=True
-            )
-        with self._statistics_sequence_lock:
             keep_history = sequence > self._history_clear_sequence
+        collect_stats_rows = bool(eligible and self._usage_statistics.enabled)
+        stats_attempt_rows = [] if collect_stats_rows else None
+        for attempt in attempts_in:
+            row_dict = self._insert_attempt(
+                conn, request_id, attempt, return_stats_row=collect_stats_rows
+            )
+            if stats_attempt_rows is not None and row_dict is not None:
+                stats_attempt_rows.append(row_dict)
+        if eligible:
+            req_row = None
+            if collect_stats_rows:
+                req_row = {
+                    "request_id": request_id,
+                    "client_format": client_format,
+                    "endpoint": endpoint,
+                    "model": model_name,
+                    "status_code": status_code,
+                    "duration_ms": clamped_duration,
+                    "first_byte_ms": clamped_first_byte,
+                    "request_profile": request_profile,
+                    "finished_at": finished_at,
+                }
+                if len(stats_attempt_rows) > 1:
+                    stats_attempt_rows.sort(
+                        key=lambda a: (
+                            a["attempt_no"],
+                            a["provider"],
+                            a["key_index"],
+                            a["upstream_format"],
+                        )
+                    )
+            self._reconcile_usage_statistics_safely(
+                conn,
+                request_id,
+                live_write=True,
+                request_row=req_row,
+                attempt_rows=stats_attempt_rows,
+            )
         if sequence and not keep_history:
             conn.execute("DELETE FROM requests WHERE request_id = ?", (request_id,))
 
@@ -796,15 +878,22 @@ class RequestHistoryStore:
         request_id: str,
         *,
         live_write: bool = False,
+        request_row: Optional[Dict[str, Any]] = None,
+        attempt_rows: Optional[list[Dict[str, Any]]] = None,
     ) -> bool:
         conn.execute("SAVEPOINT usage_statistics_write")
         try:
             changed = self._usage_statistics.reconcile_request(
-                conn, request_id, live_write=live_write
+                conn,
+                request_id,
+                live_write=live_write,
+                request_row=request_row,
+                attempt_rows=attempt_rows,
             )
             conn.execute("RELEASE SAVEPOINT usage_statistics_write")
             return bool(changed)
         except Exception as exc:
+            self._backfill_idle = False
             conn.execute("ROLLBACK TO SAVEPOINT usage_statistics_write")
             conn.execute("RELEASE SAVEPOINT usage_statistics_write")
             conn.execute(
@@ -824,10 +913,25 @@ class RequestHistoryStore:
             return False
 
     @staticmethod
-    def _insert_attempt(conn: sqlite3.Connection, request_id: str, attempt: Dict[str, Any]) -> None:
+    def _insert_attempt(
+        conn: sqlite3.Connection,
+        request_id: str,
+        attempt: Dict[str, Any],
+        *,
+        return_stats_row: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         http_status = attempt.get("http_status")
         usage_totals = normalize_usage(attempt.get("usage") or attempt)
         cost_usd = safe_float(attempt.get("cost_usd"))
+        attempt_no = int(attempt.get("attempt_no") or 0)
+        provider = str(attempt.get("provider") or "")
+        key_index = int(attempt.get("key_index") or 0)
+        provider_model = str(attempt.get("provider_model") or "")
+        upstream_format = str(attempt.get("upstream_format") or "")
+        outcome = str(attempt.get("outcome") or "")
+        clamped_duration = max(0, int(attempt.get("duration_ms") or 0))
+        clamped_first_event = max(0, int(attempt.get("first_event_ms") or 0))
+        cost_status = str(attempt.get("cost_status") or "legacy")
         conn.execute(
             """
             INSERT OR REPLACE INTO attempts (
@@ -843,14 +947,14 @@ class RequestHistoryStore:
             """,
             (
                 request_id,
-                int(attempt.get("attempt_no") or 0),
-                str(attempt.get("provider") or ""),
-                int(attempt.get("key_index") or 0),
+                attempt_no,
+                provider,
+                key_index,
                 str(attempt.get("key_masked") or ""),
                 str(attempt.get("key_id") or ""),
-                str(attempt.get("provider_model") or ""),
-                str(attempt.get("upstream_format") or ""),
-                str(attempt.get("outcome") or ""),
+                provider_model,
+                upstream_format,
+                outcome,
                 str(attempt.get("error_type") or ""),
                 str(attempt.get("reason") or ""),
                 int(http_status) if http_status is not None else None,
@@ -863,9 +967,9 @@ class RequestHistoryStore:
                 str(attempt.get("failure_owner") or "")[:100],
                 json.dumps(attempt.get("state_action") or {}, ensure_ascii=False),
                 json.dumps(attempt.get("conversion_details") or {}, ensure_ascii=False),
-                max(0, int(attempt.get("duration_ms") or 0)),
+                clamped_duration,
                 max(0, int(attempt.get("upstream_headers_ms") or 0)),
-                max(0, int(attempt.get("first_event_ms") or 0)),
+                clamped_first_event,
                 max(0, int(attempt.get("generation_wait_ms") or 0)),
                 str(attempt.get("finish_reason") or "")[:100],
                 usage_totals["input_tokens"],
@@ -876,11 +980,32 @@ class RequestHistoryStore:
                 usage_totals["reasoning_tokens"],
                 usage_totals["total_tokens"],
                 cost_usd,
-                str(attempt.get("cost_status") or "legacy"),
+                cost_status,
                 str(attempt.get("pricing_source") or ""),
                 json.dumps(attempt.get("pricing_snapshot") or {}, ensure_ascii=False),
             ),
         )
+        if not return_stats_row:
+            return None
+        return {
+            "attempt_no": attempt_no,
+            "provider": provider,
+            "key_index": key_index,
+            "provider_model": provider_model,
+            "upstream_format": upstream_format,
+            "outcome": outcome,
+            "duration_ms": clamped_duration,
+            "first_event_ms": clamped_first_event,
+            "input_tokens": usage_totals["input_tokens"],
+            "uncached_input_tokens": usage_totals["uncached_input_tokens"],
+            "cached_input_tokens": usage_totals["cached_input_tokens"],
+            "cache_write_tokens": usage_totals["cache_write_tokens"],
+            "output_tokens": usage_totals["output_tokens"],
+            "reasoning_tokens": usage_totals["reasoning_tokens"],
+            "total_tokens": usage_totals["total_tokens"],
+            "cost_usd": cost_usd,
+            "cost_status": cost_status,
+        }
 
     def _prune_locked(self, conn: sqlite3.Connection) -> None:
         import sys
@@ -926,11 +1051,18 @@ class RequestHistoryStore:
         filters = filters or {}
         try:
             where, params = self._request_where(filters)
-            with self._connection() as conn:
-                total = int(conn.execute(f"SELECT COUNT(*) FROM requests r {where}", params).fetchone()[0])
-                rows = conn.execute(
+            with self._read_connection() as conn:
+                cur = conn.cursor()
+                cur.row_factory = None
+                rows = cur.execute(
                     f"""
-                    SELECT r.*
+                    SELECT
+                      r.request_id, r.client_format, r.endpoint, r.model, r.stream, r.path,
+                      r.status_code, r.duration_ms, r.first_byte_ms,
+                      r.input_tokens, r.uncached_input_tokens, r.cached_input_tokens,
+                      r.cache_write_tokens, r.output_tokens, r.reasoning_tokens, r.total_tokens,
+                      r.cost_usd, r.cost_status, r.client_ip, r.client_key_id, r.client_key_name,
+                      r.client_key_masked, r.reasoning_effort, r.finished_at, r.error, r.routing_trace
                     FROM requests r
                     {where}
                     ORDER BY r.finished_at DESC, r.request_id DESC
@@ -938,15 +1070,18 @@ class RequestHistoryStore:
                     """,
                     [*params, limit, offset],
                 ).fetchall()
-                # Batch-load attempts for the whole page to avoid an N+1 query
-                # per row (page is small but this still saves one round-trip per
-                # request on every poll).
-                attempts_by_request = self._attempts_batch(conn, [row["request_id"] for row in rows])
-                items = []
-                for row in rows:
-                    item = self._request_from_row(row)
-                    item["attempts"] = attempts_by_request.get(item["request_id"], [])
-                    items.append(self._summarize_request(item))
+                if not where and offset == 0 and len(rows) < limit:
+                    total = len(rows)
+                else:
+                    total = int(cur.execute(f"SELECT COUNT(*) FROM requests r {where}", params).fetchone()[0])
+                if not rows:
+                    items = []
+                else:
+                    attempts_by_request = self._attempts_batch_summary(cur, [row[0] for row in rows])
+                    items = [
+                        self._summarize_request_tuple(row, attempts_by_request.get(row[0]))
+                        for row in rows
+                    ]
             return {
                 "source": "sqlite",
                 "total": total,
@@ -1138,7 +1273,7 @@ class RequestHistoryStore:
         try:
             self._ensure_ready()
             with self._lock:
-                with self._connection() as conn:
+                with self._read_connection() as conn:
                     rows = conn.execute(
                         """
                         SELECT DISTINCT provider, provider_model FROM attempts
@@ -1282,7 +1417,7 @@ class RequestHistoryStore:
                 "usage": empty_usage_with_cost(),
                 "by_model_usage": {},
             }
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 usage_columns = (
                     "input_tokens",
                     "uncached_input_tokens",
@@ -1431,7 +1566,7 @@ class RequestHistoryStore:
             limit = max(0, min(500, int(limit)))
             if limit <= 0:
                 return []
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     SELECT *
@@ -1459,7 +1594,7 @@ class RequestHistoryStore:
             return None
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 row = conn.execute("SELECT * FROM requests WHERE request_id = ?", (rid,)).fetchone()
                 if row is None:
                     return None
@@ -1481,7 +1616,7 @@ class RequestHistoryStore:
             end = ((now // bucket_s) + 1) * bucket_s
             start = end - bucket_s * buckets
             series = [self._new_bucket(start + i * bucket_s, bucket_s) for i in range(buckets)]
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     SELECT request_id, client_format, model, status_code, duration_ms,
@@ -1626,7 +1761,7 @@ class RequestHistoryStore:
         limit = max(20, min(5000, int(limit or 500)))
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 rows = conn.execute(
                     """
                     SELECT a.outcome, a.error_type, a.duration_ms, a.first_event_ms
@@ -1787,7 +1922,7 @@ class RequestHistoryStore:
         where = "WHERE " + " AND ".join(clauses) if clauses else ""
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 total = int(
                     conn.execute(
                         f"SELECT COUNT(DISTINCT r.model) FROM requests r {where}", params
@@ -1897,7 +2032,7 @@ class RequestHistoryStore:
         params: list[Any] = [model, *filter_params]
         try:
             self._ensure_ready()
-            with self._connection() as conn:
+            with self._read_connection() as conn:
                 summary_row = conn.execute(
                     f"""
                     {self._model_usage_select()}
@@ -2146,6 +2281,7 @@ class RequestHistoryStore:
         self._ensure_ready()
         with self._statistics_sequence_lock:
             self._statistics_clear_sequence = self._statistics_sequence
+        self._backfill_idle = False
         with self._lock:
             with self._connection() as conn:
                 return self._usage_statistics.clear(conn)
@@ -2665,6 +2801,267 @@ class RequestHistoryStore:
         if item.get("error"):
             out["error"] = str(item.get("error"))[:500]
         out["routing_summary"] = summarize_request(item)
+        return out
+
+    @staticmethod
+    def _attempts_batch_summary(cur: sqlite3.Cursor, request_ids) -> Dict[str, tuple]:
+        ids = [str(rid or "") for rid in request_ids if rid]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = cur.execute(
+            f"""
+            SELECT request_id, attempt_no, provider, upstream_format, outcome, error_type, reason, http_status, failure_owner
+            FROM attempts
+            WHERE request_id IN ({placeholders})
+            ORDER BY request_id ASC, attempt_no ASC, provider ASC, key_index ASC, upstream_format ASC
+            """,
+            ids,
+        ).fetchall()
+        # Per request accumulator:
+        # [count, failed_count, providers_ord, formats_ord, err_types, reasons,
+        #  http_statuses, outcomes, success_tup, final_tup]
+        grouped: Dict[str, list] = {}
+        for (
+            rid,
+            attempt_no,
+            provider,
+            upstream_format,
+            outcome,
+            error_type,
+            reason,
+            http_status,
+            failure_owner,
+        ) in rows:
+            acc = grouped.get(rid)
+            if acc is None:
+                acc = [0, 0, [], [], [], [], [], [], None, None]
+                grouped[rid] = acc
+            acc[0] += 1
+            if outcome == "success":
+                if acc[8] is None:
+                    acc[8] = (attempt_no or 0, provider or "unknown", upstream_format or "unknown", failure_owner or "")
+            else:
+                acc[1] += 1
+            if provider:
+                ps = provider if isinstance(provider, str) else str(provider)
+                if ps not in acc[2]:
+                    acc[2].append(ps)
+            if upstream_format:
+                fs = upstream_format if isinstance(upstream_format, str) else str(upstream_format)
+                if fs not in acc[3]:
+                    acc[3].append(fs)
+            if error_type:
+                es = error_type if isinstance(error_type, str) else str(error_type)
+                if es not in acc[4]:
+                    acc[4].append(es)
+            if reason:
+                rs = reason if isinstance(reason, str) else str(reason)
+                if rs not in acc[5]:
+                    acc[5].append(rs)
+            if http_status is not None:
+                hs = str(http_status)
+                if hs not in acc[6]:
+                    acc[6].append(hs)
+            if outcome:
+                os_s = outcome if isinstance(outcome, str) else str(outcome)
+                if os_s not in acc[7]:
+                    acc[7].append(os_s)
+            acc[9] = (provider or "", upstream_format or "", reason or "", error_type or "", failure_owner or "")
+        return {
+            rid: tuple(acc) for rid, acc in grouped.items()
+        }
+
+    @staticmethod
+    def _summarize_request_tuple(row: tuple, att_acc: Optional[tuple]) -> Dict[str, Any]:
+        (
+            rid,
+            client_format,
+            endpoint,
+            model,
+            stream,
+            path,
+            status_code_raw,
+            duration_ms,
+            first_byte_ms,
+            in_t,
+            uncached_t,
+            cached_t,
+            cache_write_t,
+            out_t,
+            reasoning_t,
+            _tot_t,
+            cost_usd,
+            cost_status,
+            client_ip,
+            ck_id,
+            ck_name,
+            ck_masked,
+            reasoning_effort,
+            finished_at,
+            error_text,
+            raw_trace,
+        ) = row
+        status_code = int(status_code_raw or 0)
+        if att_acc is not None:
+            (
+                attempts_count,
+                failed_count,
+                providers_ord,
+                formats_ord,
+                err_types,
+                reasons,
+                http_statuses,
+                outcomes,
+                success_tup,
+                final_tup,
+            ) = att_acc
+        else:
+            attempts_count = 0
+            failed_count = 0
+            providers_ord = []
+            formats_ord = []
+            err_types = []
+            reasons = []
+            http_statuses = []
+            outcomes = []
+            success_tup = None
+            final_tup = None
+
+        out: Dict[str, Any] = {
+            "request_id": rid,
+            "client_format": client_format if client_format is not None else "unknown",
+            "endpoint": endpoint if endpoint is not None else "unknown",
+            "model": model if model is not None else "",
+            "stream": bool(stream),
+            "path": path if path is not None else "",
+            "status_code": status_code,
+            "status": "success" if status_code < 400 else "failed",
+            "duration_ms": int(duration_ms or 0),
+            "first_byte_ms": int(first_byte_ms or 0),
+            "client_ip": str(client_ip or ""),
+            "reasoning_effort": str(reasoning_effort or ""),
+            "cost_status": str(cost_status or "legacy"),
+            "finished_at": int(finished_at or 0),
+            "attempts_count": attempts_count,
+            "providers": sorted(providers_ord) if len(providers_ord) > 1 else list(providers_ord),
+            "upstream_formats": sorted(formats_ord) if len(formats_ord) > 1 else list(formats_ord),
+            "error_types": sorted(err_types) if len(err_types) > 1 else err_types,
+            "failure_reasons": sorted(reasons) if len(reasons) > 1 else reasons,
+            "attempt_http_statuses": sorted(http_statuses) if len(http_statuses) > 1 else http_statuses,
+            "attempt_outcomes": sorted(outcomes) if len(outcomes) > 1 else outcomes,
+        }
+        ck_id_i = int(ck_id or 0)
+        ck_name_s = str(ck_name or "")
+        if ck_id_i or ck_name_s:
+            out["client_key_id"] = ck_id_i
+            out["client_key_name"] = ck_name_s
+            out["client_key_masked"] = str(ck_masked or "")
+
+        in_v = max(0, int(in_t or 0))
+        unc_v = max(0, int(uncached_t or 0))
+        cac_v = max(0, int(cached_t or 0))
+        cw_v = max(0, int(cache_write_t or 0))
+        out_v = max(0, int(out_t or 0))
+        reas_v = max(0, int(reasoning_t or 0))
+        norm_in = max(in_v, unc_v + cac_v + cw_v)
+        norm_tot = norm_in + out_v
+        if norm_in > 0 or out_v > 0 or norm_tot > 0:
+            out["usage"] = {
+                "input_tokens": norm_in,
+                "uncached_input_tokens": unc_v,
+                "cached_input_tokens": cac_v,
+                "cache_write_tokens": cw_v,
+                "output_tokens": out_v,
+                "reasoning_tokens": min(reas_v, out_v) if out_v else reas_v,
+                "total_tokens": norm_tot,
+            }
+            out["input_tokens"] = norm_in
+            out["output_tokens"] = out_v
+            out["total_tokens"] = norm_tot
+            out["cost_usd"] = round(float(cost_usd or 0.0), 10)
+
+        err_trunc = str(error_text)[:500] if error_text else ""
+        if err_trunc:
+            out["error"] = err_trunc
+
+        trace: Any = ()
+        if raw_trace and raw_trace != "[]":
+            try:
+                parsed = json.loads(raw_trace)
+                if isinstance(parsed, list):
+                    trace = parsed
+            except Exception:
+                trace = ()
+
+        if attempts_count == 0:
+            blockers = [
+                event for event in trace
+                if isinstance(event, dict) and str(event.get("code") or "") == "format_blocked_by_parameter"
+            ] if trace else ()
+            if blockers:
+                labels: list = []
+                seen_lbl = set()
+                for event in blockers:
+                    tf = event.get("target_format")
+                    fld = event.get("field")
+                    if tf and fld:
+                        lbl = f"{tf}: {fld}"
+                        if lbl not in seen_lbl:
+                            seen_lbl.add(lbl)
+                            labels.append(lbl)
+                headline = "No eligible upstream candidate. Format blockers: " + ", ".join(labels) + "."
+                next_action = "Use a compatible upstream format or remove the listed stateful request fields."
+            else:
+                headline = "No upstream attempt was recorded."
+                next_action = "Check routing filters, model support, provider enable state, key availability, and active circuits."
+            summary_outcome = "no_attempts"
+            final_provider = ""
+            final_fmt = ""
+            final_owner = ""
+        elif success_tup is not None:
+            s_no, s_prov, s_fmt, s_owner = success_tup
+            if failed_count:
+                headline = f"Recovered on attempt {s_no}: {s_prov} returned a usable {s_fmt} response."
+                summary_outcome = "recovered"
+                next_action = "Inspect earlier failed attempts only if latency or cost is unexpected."
+            else:
+                headline = f"Routed directly to {s_prov} using {s_fmt}; no transparent fallback was needed."
+                summary_outcome = "direct_success"
+                next_action = "No action needed."
+            final_provider = s_prov if s_prov != "unknown" else ""
+            final_fmt = s_fmt if s_fmt != "unknown" else ""
+            final_owner = s_owner
+        else:
+            f_prov, f_fmt, f_reason, f_etype, f_owner = final_tup or ("", "", "", "", "")
+            reason_s = f_reason or f_etype or err_trunc or "unknown"
+            headline = f"All recorded attempts failed; final reason: {reason_s}."
+            summary_outcome = "failed"
+            next_action = "Check the failed attempt reasons, provider health, model support, and key state."
+            final_provider = f_prov
+            final_fmt = f_fmt
+            final_owner = f_owner
+
+        terminal_owner = ""
+        if trace:
+            for event in reversed(trace):
+                if isinstance(event, dict) and event.get("code") in ("no_candidate", "attempt_failed", "attempt_succeeded"):
+                    terminal_owner = event.get("owner") or ""
+                    break
+
+        out["routing_summary"] = {
+            "outcome": summary_outcome,
+            "headline": headline,
+            "attempts": attempts_count,
+            "failed_attempts": failed_count,
+            "providers": providers_ord,
+            "upstream_formats": formats_ord,
+            "final_provider": final_provider,
+            "final_upstream_format": final_fmt,
+            "status_code": status_code,
+            "next_action": next_action,
+            "owner": terminal_owner or final_owner or "",
+        }
         return out
 
     @staticmethod

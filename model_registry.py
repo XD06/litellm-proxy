@@ -5,12 +5,15 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import datetime
+from functools import lru_cache
 import hashlib
 import json
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.error import URLError
 from urllib.parse import urlparse
 
 from proxy_utils import key_fingerprint, key_proxy, key_value, resolve_upstream_proxy
@@ -1277,15 +1280,19 @@ def resolve_key_provider_model(
 # falsely rejecting a renamed model, the dict-form lookup falls back to
 # searching by provider_model (raw) when the canonical key is not found.
 # ---------------------------------------------------------------------------
-def _normalized_variants(mid: str) -> set:
-    """Return the normalize-model-id variants (prefix-stripped, lower) as a set."""
-    _best, candidates = normalize_model_id("", str(mid or ""))
-    out = set()
-    for candidate in candidates:
-        out.add(str(candidate or "").lower())
-    if str(mid or "").strip():
-        out.add(str(mid or "").strip().lower())
-    return out
+@lru_cache(maxsize=4096)
+def _normalized_variants_cached(mid_str: str) -> frozenset:
+    _best, candidates = normalize_model_id("", mid_str)
+    out = {str(candidate or "").lower() for candidate in candidates}
+    stripped = mid_str.strip()
+    if stripped:
+        out.add(stripped.lower())
+    return frozenset(out)
+
+
+def _normalized_variants(mid: str) -> frozenset:
+    """Return the normalize-model-id variants (prefix-stripped, lower) as a cached frozenset."""
+    return _normalized_variants_cached(str(mid or ""))
 
 
 def _normalized_intersection(value: str, candidates) -> bool:
@@ -1768,8 +1775,10 @@ def fetch_upstream_models(
         proxy_url = resolve_upstream_proxy(base_url, key_proxy(key_entry), pcfg.get("proxy"), config.get("proxy"))
 
         errors: List[str] = []
+        skip_origin_fallback = False
 
         def _fetch(candidate_base_url: str):
+            nonlocal skip_origin_fallback
             try:
                 data = upstream_client.fetch_models(candidate_base_url, models_path, headers=headers, timeout_s=6, proxy_url=proxy_url)
                 if data:
@@ -1777,20 +1786,32 @@ def fetch_upstream_models(
                 errors.append(f"{candidate_base_url.rstrip('/')}{models_path}: empty response")
                 return None
             except Exception as e:
-                errors.append(f"{candidate_base_url.rstrip('/')}{models_path}: {_sanitize_error(e, pcfg.get('keys') or [])}")
+                sanitized = _sanitize_error(e, pcfg.get("keys") or [])
+                errors.append(f"{candidate_base_url.rstrip('/')}{models_path}: {sanitized}")
+                if (
+                    sanitized.startswith("HTTP 401 ")
+                    or sanitized.startswith("HTTP 403 ")
+                    or isinstance(e, (URLError, socket.timeout, TimeoutError, OSError))
+                    or "URLError" in sanitized
+                    or "TimeoutError" in sanitized
+                    or "timed out" in sanitized.lower()
+                    or "ConnectionRefused" in sanitized
+                ):
+                    skip_origin_fallback = True
                 return None
 
         data = _fetch(base_url)
         if data:
             return data
 
-        parsed = urlparse(base_url)
-        if parsed.scheme and parsed.netloc and (parsed.path or "").strip("/"):
-            origin_url = f"{parsed.scheme}://{parsed.netloc}"
-            if origin_url != base_url:
-                data = _fetch(origin_url)
-                if data:
-                    return data
+        if not skip_origin_fallback:
+            parsed = urlparse(base_url)
+            if parsed.scheme and parsed.netloc and (parsed.path or "").strip("/"):
+                origin_url = f"{parsed.scheme}://{parsed.netloc}"
+                if origin_url != base_url:
+                    data = _fetch(origin_url)
+                    if data:
+                        return data
 
         # static_models as fallback when live fetch fails
         static_models = pcfg.get("static_models")
@@ -1833,10 +1854,49 @@ def fetch_upstream_models(
             variant_map: Dict[str, List[str]] = {}
             raw_ids: List[str] = []
             errors = []
-            for key_index, key_entry in enumerate(configured_keys):
-                fingerprint = key_fingerprint(key_entry)
+            unreachable_endpoints: Dict[Tuple[str, Optional[str]], str] = {}
+            endpoint_lock = threading.Lock()
+            base_url_cfg = str(pcfg.get("base_url") or "").rstrip("/")
+
+            def _probe_key(item: Tuple[int, Any]):
+                key_index, key_entry = item
+                fp = key_fingerprint(key_entry)
+                ep_proxy = resolve_upstream_proxy(base_url_cfg, key_proxy(key_entry), pcfg.get("proxy"), config.get("proxy"))
+                ep_key = (base_url_cfg, ep_proxy)
+                with endpoint_lock:
+                    prior_err = unreachable_endpoints.get(ep_key)
+                if prior_err is not None and not (pcfg.get("static_models") or []):
+                    return key_index, key_entry, fp, None, RuntimeError(prior_err)
                 try:
                     upstream_data = fetch_one(provider, key_entry)
+                    return key_index, key_entry, fp, upstream_data, None
+                except Exception as exc:
+                    err_s = _sanitize_error(exc, configured_keys)
+                    if (
+                        "URLError" in err_s
+                        or "TimeoutError" in err_s
+                        or "timed out" in err_s.lower()
+                        or "ConnectionRefused" in err_s
+                    ):
+                        with endpoint_lock:
+                            unreachable_endpoints.setdefault(ep_key, err_s)
+                    return key_index, key_entry, fp, None, exc
+
+            if len(configured_keys) > 1:
+                key_ex = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(6, len(configured_keys))
+                )
+                try:
+                    key_results = list(key_ex.map(_probe_key, enumerate(configured_keys)))
+                finally:
+                    key_ex.shutdown(wait=False, cancel_futures=True)
+            else:
+                key_results = [_probe_key(item) for item in enumerate(configured_keys)]
+
+            for key_index, key_entry, fingerprint, upstream_data, fetch_exc in key_results:
+                try:
+                    if fetch_exc is not None:
+                        raise fetch_exc
                     if not upstream_data:
                         raise RuntimeError("empty upstream models")
                     key_union, key_map, key_raw_ids, key_variants = parse_provider_models(provider, upstream_data)
@@ -1951,8 +2011,9 @@ def fetch_upstream_models(
         providers_list = [p for p in providers_cfg.keys() if (providers_cfg.get(p) or {}).get("enabled", True)]
         # A provider-level catalog is not enough when keys have different
         # entitlements. Reuse the provider refresh path, which walks every key.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(providers_list)))) as ex:
-            futs = {
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(providers_list))))
+        try:
+            futs = [
                 ex.submit(
                     fetch_upstream_models,
                     config,
@@ -1960,11 +2021,15 @@ def fetch_upstream_models(
                     upstream_client,
                     format_provider=format_provider,
                     only_provider=p,
-                ): p
+                )
                 for p in providers_list
-            }
-            end = time.time() + 8.0
-            for fut, p in list(futs.items()):
+            ]
+            try:
+                union_timeout = float((config.get("models") or {}).get("refresh_total_timeout_s", 8.0) or 8.0)
+            except (TypeError, ValueError):
+                union_timeout = 8.0
+            end = time.time() + max(0.05, union_timeout)
+            for fut in futs:
                 remaining = max(0.0, end - time.time())
                 if remaining <= 0:
                     break
@@ -1973,6 +2038,8 @@ def fetch_upstream_models(
                 except Exception:
                     # Provider refresh stores its own sanitized error state.
                     continue
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
         # Preserve the live-discovery response contract: publish discovered
         # canonical IDs only. Configured aliases are included by the separate
         # saved snapshot path, not injected into an upstream refresh response.

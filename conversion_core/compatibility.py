@@ -28,6 +28,29 @@ def _contains_key(value: Any, field: str) -> bool:
     return False
 
 
+def _find_keys(root: Any, targets: tuple[str, ...]) -> set[str]:
+    """Single-pass iterative scan returning whichever target keys exist anywhere in *root*."""
+    found: set[str] = set()
+    target_set = set(targets)
+    stack = [root]
+    while stack and len(found) < len(target_set):
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key in target_set - found:
+                if key in node:
+                    found.add(key)
+            if len(found) >= len(target_set):
+                break
+            for child in node.values():
+                if isinstance(child, (dict, list)):
+                    stack.append(child)
+        elif isinstance(node, list):
+            for child in node:
+                if isinstance(child, (dict, list)):
+                    stack.append(child)
+    return found
+
+
 def _analyze_responses(request: Dict[str, Any], target: str, report: ConversionReport) -> None:
     if request.get("reasoning") is not None:
         report.add("reasoning", "map", target="reasoning_effort" if target == CHAT else "thinking")
@@ -104,8 +127,10 @@ def _analyze_anthropic(request: Dict[str, Any], target: str, report: ConversionR
             report.add("output_config.format", "map", target="response_format" if target == CHAT else "text.format")
         if request["output_config"].get("effort") is not None:
             report.add("output_config.effort", "map", target="reasoning_effort" if target == CHAT else "reasoning.effort")
-    for field in ("cache_control", "service_tier", "inference_geo"):
-        if request.get(field) is not None or _contains_key(request, field):
+    anthropic_hints = ("cache_control", "service_tier", "inference_geo")
+    found_hints = _find_keys(request, anthropic_hints)
+    for field in anthropic_hints:
+        if request.get(field) is not None or field in found_hints:
             report.add(field, "safe_drop", detail="provider hint does not alter message/tool semantics")
     if request.get("container") is not None:
         report.add("container", "block", detail="target protocol has no equivalent reusable container")

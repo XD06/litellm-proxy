@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import datetime as _dt
+from functools import lru_cache
 import hashlib
 import json
 import math
 import time
 import zlib
 from typing import Any, Dict, Iterable, Optional
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
 
 from usage_accounting import normalize_usage, safe_float
 
@@ -109,12 +115,11 @@ def _local_timezone_name() -> str:
     return f"{sign}{hours:02d}:{minutes:02d}"
 
 
+@lru_cache(maxsize=16)
 def _timezone(value: str):
     name = str(value or "").strip()
-    if name:
+    if name and ZoneInfo is not None:
         try:
-            from zoneinfo import ZoneInfo
-
             return ZoneInfo(name)
         except Exception:
             pass
@@ -544,16 +549,26 @@ class UsageStatisticsStore:
         *,
         now: Optional[int] = None,
         live_write: bool = False,
+        request_row: Optional[Dict[str, Any]] = None,
+        attempt_rows: Optional[Iterable[Dict[str, Any]]] = None,
     ) -> bool:
         if not self.enabled or not str(request_id or ""):
             return False
-        now_i = _safe_int(now or time.time())
-        meta = self.ensure_meta(conn, now=now_i)
-        request, attempts = self._request_rows(conn, request_id)
-        if request is None:
-            return False
-        if self._is_probe_request(request):
-            return False
+        if request_row is not None:
+            request = request_row
+            attempts = list(attempt_rows or [])
+            if self._is_probe_request(request):
+                return False
+            now_i = _safe_int(now or time.time())
+            meta = self.ensure_meta(conn, now=now_i)
+        else:
+            now_i = _safe_int(now or time.time())
+            meta = self.ensure_meta(conn, now=now_i)
+            request, attempts = self._request_rows(conn, request_id)
+            if request is None:
+                return False
+            if self._is_probe_request(request):
+                return False
         generation = _safe_int(meta.get("generation")) or 1
         old = conn.execute(
             """

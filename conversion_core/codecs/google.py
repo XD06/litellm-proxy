@@ -142,8 +142,11 @@ def _google_tool_name(name: str, used: Optional[set] = None) -> str:
     return candidate
 
 
+_GEMINI_MAJOR_VERSION_RE = re.compile(r"gemini[-/]?(\d+)(?:\.|-|$)")
+
+
 def _is_gemini_3(model: str) -> bool:
-    match = re.search(r"gemini[-/]?(\d+)(?:\.|-|$)", str(model or "").lower())
+    match = _GEMINI_MAJOR_VERSION_RE.search(str(model or "").lower())
     if not match:
         return False
     try:

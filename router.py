@@ -21,6 +21,9 @@ PROVIDER_SELECT_MODES = ("priority_failover", "round_robin", "weighted_rr", "ran
 FORMAT_PREFERENCE_MODES = ("priority_first", "native_first")
 
 
+_UNSET_PROXY = object()
+
+
 def _key_fingerprint(key_value_str: str) -> str:
     """Return a short SHA-256 digest of a key value for state matching.
 
@@ -31,7 +34,7 @@ def _key_fingerprint(key_value_str: str) -> str:
     return hashlib.sha256(key_value_str.encode("utf-8")).hexdigest()[:16]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Attempt:
     request_id: str
     attempt_no: int
@@ -193,6 +196,27 @@ class UpstreamRouter:
         ] = {}
         self._model_cache_version = model_registry.models_version()
         self._snapshot_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._state_version: int = 0
+        self._routing_order_version: int = 0
+        self._provider_order_cache: Dict[tuple, list] = {}
+        self._live_metrics: Dict[str, Dict[str, float]] = {}
+
+        retry_cfg = self.cfg.get("retry") or {}
+        self._compat_ladder = self._parse_ladder(
+            retry_cfg.get("compatibility_failure_ladder_s"), [10, 60, 3600]
+        )
+        self._credential_ladder = self._parse_ladder(
+            retry_cfg.get("credential_failure_ladder_s"), [3600, 21600, 86400]
+        )
+        raw_key_ladder = retry_cfg.get("key_failure_ladder_s")
+        if raw_key_ladder is None:
+            raw_key_ladder = retry_cfg.get("key_failure_ladder")
+        self._key_ladder = self._parse_ladder(raw_key_ladder, [10, 60, 3600])
+
+        self._provider_formats_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._proxy_cache: Dict[Tuple[str, int, str], Optional[str]] = {}
+        for _prov in (self.cfg.get("providers") or {}):
+            self._provider_formats_cache[str(_prov)] = self._compute_provider_formats(str(_prov))
 
         # Health scores for auto routing mode (updated externally via
         # update_health_scores()).
@@ -209,6 +233,52 @@ class UpstreamRouter:
     # ---------------------------------------------------------------------
     # public
     # ---------------------------------------------------------------------
+    @staticmethod
+    def _parse_ladder(raw: Any, default: List[int]) -> List[int]:
+        ladder: List[int] = []
+        if isinstance(raw, list):
+            for item in raw:
+                try:
+                    seconds = int(item)
+                except Exception:
+                    continue
+                if seconds >= 0:
+                    ladder.append(min(seconds, 86400))
+        return ladder if ladder else list(default)
+
+    def _snapshot_routing_state(
+        self, now: Optional[float] = None
+    ) -> Tuple[int, Dict[str, int], Dict[Tuple[str, int], Tuple[str, int]], set]:
+        if now is None:
+            now = time.time()
+        unavail_providers: Dict[str, int] = {}
+        unavail_keys: Dict[Tuple[str, int], Tuple[str, int]] = {}
+        blocked_compat: set = set()
+        with self._lock:
+            state_ver = self._state_version
+            for prov, ps in self._providers_state.items():
+                if not ps.runtime_enabled or ps.cooldown_until > now:
+                    rem = max(0, int(ps.cooldown_until - now)) if ps.cooldown_until > now else 0
+                    unavail_providers[prov] = rem
+            for k_id, ks in self._keys_state.items():
+                if not ks.runtime_enabled or ks.disabled_until > now or ks.cooldown_until > now:
+                    code = "key_disabled" if not ks.runtime_enabled or ks.disabled_until > now else "key_cooldown"
+                    rem = max(0, int(max(ks.cooldown_until, ks.disabled_until) - now))
+                    unavail_keys[k_id] = (code, rem)
+            if self._compatibility_state:
+                expired = []
+                for ck, cs in self._compatibility_state.items():
+                    if cs.available(now):
+                        expired.append(ck)
+                    else:
+                        blocked_compat.add(ck)
+                if expired:
+                    for ck in expired:
+                        self._compatibility_state.pop(ck, None)
+                    self._invalidate_snapshot_locked()
+                    state_ver = self._state_version
+        return state_ver, unavail_providers, unavail_keys, blocked_compat
+
     def iter_attempts(
         self,
         canonical_model: str,
@@ -233,28 +303,52 @@ class UpstreamRouter:
         allowed_upstream_formats: 当前调用链已经支持的上游格式集合。
         allowed_providers: 客户端密钥限定的供应商集合；非空时先剔除其它
         provider 的候选，因此限定供应商不可用会直接无候选，不会跨供应商故障转移。"""
-        max_attempts = int(self.cfg.get("routing", {}).get("max_attempts", 6))
-        provider_formats = self._select_provider_attempts(
-            canonical_model,
-            request_id=request_id,
-            client_format=client_format,
-            allowed_upstream_formats=allowed_upstream_formats,
-        )
-        provider_order = []
-        index = 0
-        while index < len(provider_formats):
-            provider, upstream_format = provider_formats[index]
-            slot_count = 1
-            while (
-                index + slot_count < len(provider_formats)
-                and provider_formats[index + slot_count] == (provider, upstream_format)
-            ):
-                slot_count += 1
-            for provider_model in self._provider_model_candidates(provider, canonical_model):
-                provider_order.extend(
-                    [(provider, upstream_format, provider_model)] * slot_count
-                )
-            index += slot_count
+        self._refresh_model_caches()
+        max_attempts = int((self.cfg.get("routing") or {}).get("max_attempts", 6))
+
+        mode = self._provider_select_mode(canonical_model)
+        provider_order = None
+        order_cache_key = None
+        if mode in ("priority_failover", "auto"):
+            allowed_tup = tuple(allowed_upstream_formats) if allowed_upstream_formats is not None else ()
+            live_bucket = int(time.time() // 15) if (mode == "auto" and self._live_metrics) else 0
+            order_cache_key = (
+                self._model_cache_version,
+                self._routing_order_version,
+                canonical_model,
+                client_format,
+                allowed_tup,
+                live_bucket,
+            )
+            provider_order = self._provider_order_cache.get(order_cache_key)
+
+        if provider_order is None:
+            provider_formats = self._select_provider_attempts(
+                canonical_model,
+                request_id=request_id,
+                client_format=client_format,
+                allowed_upstream_formats=allowed_upstream_formats,
+            )
+            provider_order = []
+            index = 0
+            n_pf = len(provider_formats)
+            while index < n_pf:
+                provider, upstream_format = provider_formats[index]
+                slot_count = 1
+                while (
+                    index + slot_count < n_pf
+                    and provider_formats[index + slot_count] == (provider, upstream_format)
+                ):
+                    slot_count += 1
+                for provider_model in self._provider_model_candidates(provider, canonical_model, _refresh=False):
+                    provider_order.extend(
+                        [(provider, upstream_format, provider_model)] * slot_count
+                    )
+                index += slot_count
+            if order_cache_key is not None:
+                if len(self._provider_order_cache) >= 1024:
+                    self._provider_order_cache.clear()
+                self._provider_order_cache[order_cache_key] = provider_order
 
         # Client keys scoped to one provider must not fail over to another one:
         # drop those candidates before any attempt/key selection happens.
@@ -277,27 +371,40 @@ class UpstreamRouter:
         max_scans = max_attempts * max(1, prov_count) * 2
         seen_candidates = set()
         stalled_scans = 0
+        compat_profile_str = str(compatibility_profile or "plain")
+        snap_ver, unavail_providers, unavail_keys, blocked_compat = self._snapshot_routing_state()
 
         while attempt_no < max_attempts and scan_no < max_scans:
+            if snap_ver != self._state_version:
+                snap_ver, unavail_providers, unavail_keys, blocked_compat = self._snapshot_routing_state()
             # 如果当前 provider 索引超出范围，重新开始一轮
             if current_prov_idx >= prov_count:
                 current_prov_idx = 0
 
             provider, upstream_format, provider_model = provider_order[current_prov_idx]
             scan_no += 1
-            sel = self._select_key(
+            sel = self._select_key_from_snapshot(
                 provider,
                 upstream_format=upstream_format,
                 provider_model=provider_model,
                 canonical_model=canonical_model,
                 seen_candidates=seen_candidates,
                 routing_trace=routing_trace,
+                unavail_providers=unavail_providers,
+                unavail_keys=unavail_keys,
             )
             if sel is None:
                 # If the provider still has an available key, every available
                 # candidate for this provider/format was already tried in this
                 # client request. Move on without cooling the provider.
-                if not self._provider_has_available_key(provider):
+                has_avail = False
+                if provider not in unavail_providers:
+                    keys = ((self.cfg.get("providers") or {}).get(provider) or {}).get("keys") or []
+                    for i, key in enumerate(keys):
+                        if (provider, i) not in unavail_keys and key_value(key):
+                            has_avail = True
+                            break
+                if not has_avail:
                     # provider 无可用 key → 冷却 provider，切换到下一个
                     self._cooldown_provider(provider, reason="no_key")
                 current_prov_idx += 1
@@ -324,34 +431,36 @@ class UpstreamRouter:
                 current_prov_idx += 1
                 continue
 
-            if not self._compatibility_available(
-                provider,
-                key_fingerprint,
-                canonical_model,
-                provider_model,
-                upstream_format,
-                compatibility_profile,
-            ):
-                seen_candidates.add(candidate_id)
-                if routing_trace is not None:
-                    _record_trace(
-                        routing_trace,
-                        "compatibility_circuit",
-                        provider=provider,
-                        key_index=key_index,
-                        key_id=key_fingerprint[:10],
-                        key_masked=_mask_key(key),
-                        canonical_model=canonical_model,
-                        provider_model=provider_model,
-                        upstream_format=upstream_format,
-                        compatibility_profile=compatibility_profile,
-                    )
-                current_prov_idx += 1
-                continue
+            if blocked_compat:
+                compat_key = (
+                    str(provider),
+                    str(key_fingerprint),
+                    str(canonical_model or ""),
+                    str(provider_model or ""),
+                    str(upstream_format or "chat_completions"),
+                    compat_profile_str,
+                )
+                if compat_key in blocked_compat:
+                    seen_candidates.add(candidate_id)
+                    if routing_trace is not None:
+                        _record_trace(
+                            routing_trace,
+                            "compatibility_circuit",
+                            provider=provider,
+                            key_index=key_index,
+                            key_id=key_fingerprint[:10],
+                            key_masked=_mask_key(key),
+                            canonical_model=canonical_model,
+                            provider_model=provider_model,
+                            upstream_format=upstream_format,
+                            compatibility_profile=compatibility_profile,
+                        )
+                    current_prov_idx += 1
+                    continue
 
             seen_candidates.add(candidate_id)
             attempt_no += 1
-            url, headers, provider_model, proxy_url = self._build_attempt_details(
+            url, headers, resolved_model, proxy_url = self._build_attempt_details(
                 provider,
                 canonical_model,
                 key,
@@ -370,11 +479,11 @@ class UpstreamRouter:
                     key_id=key_fingerprint[:10],
                     key_masked=_mask_key(key),
                     canonical_model=canonical_model,
-                    provider_model=provider_model,
+                    provider_model=resolved_model,
                     upstream_format=upstream_format,
                     attempt_no=attempt_no,
                 )
-             
+
             yield Attempt(
                 request_id=request_id,
                 attempt_no=attempt_no,
@@ -383,16 +492,16 @@ class UpstreamRouter:
                 key=key,
                 url=url,
                 headers=headers,
-                provider_model=provider_model,
+                provider_model=resolved_model,
                 upstream_format=upstream_format,
                 proxy_url=proxy_url,
                 canonical_model=canonical_model,
-                compatibility_profile=str(compatibility_profile or "plain"),
+                compatibility_profile=compat_profile_str,
                 key_fingerprint=key_fingerprint,
             )
             current_prov_idx += 1
 
-    def report_success(self, attempt: Attempt) -> None:
+    def report_success(self, attempt: Attempt, *, latency_ms: Optional[float] = None) -> None:
         now = time.time()
         with self._lock:
             ks = self._keys_state.get((attempt.provider, attempt.key_index))
@@ -406,6 +515,17 @@ class UpstreamRouter:
             if ps:
                 ps.cooldown_until = 0.0
             self._compatibility_state.pop(self._compatibility_key(attempt), None)
+            lm = self._live_metrics.get(attempt.provider)
+            if lm is None:
+                lm = {"ewma_ttfb_ms": 0.0, "ewma_err": 0.0, "samples": 0.0, "updated_at": now}
+                self._live_metrics[attempt.provider] = lm
+            lm["ewma_err"] = 0.7 * lm["ewma_err"]
+            if latency_ms is not None and latency_ms > 0:
+                lat_f = float(latency_ms)
+                lm["ewma_ttfb_ms"] = lat_f if lm["ewma_ttfb_ms"] <= 0.0 else (0.7 * lm["ewma_ttfb_ms"] + 0.3 * lat_f)
+            lm["samples"] += 1.0
+            lm["updated_at"] = now
+            self._routing_order_version += 1
             self._invalidate_snapshot_locked()
         # 成功不需要额外行为
         _ = now
@@ -512,6 +632,15 @@ class UpstreamRouter:
             if provider_cooldown_s > 0 and http_status not in (400, 401, 403):
                 ps = self._providers_state.setdefault(attempt.provider, _ProviderState())
                 ps.cooldown_until = max(ps.cooldown_until, now + provider_cooldown_s)
+            if error_type in ("server_error", "network_error", "unknown", "rate_limited", "quota_or_balance"):
+                lm = self._live_metrics.get(attempt.provider)
+                if lm is None:
+                    lm = {"ewma_ttfb_ms": 0.0, "ewma_err": 0.0, "samples": 0.0, "updated_at": now}
+                    self._live_metrics[attempt.provider] = lm
+                lm["ewma_err"] = 0.7 * lm["ewma_err"] + 0.3
+                lm["samples"] += 1.0
+                lm["updated_at"] = now
+                self._routing_order_version += 1
             self._invalidate_snapshot_locked()
         return {
             "scope": cooldown_scope,
@@ -559,33 +688,11 @@ class UpstreamRouter:
             return state is None
 
     def _compatibility_ladder_seconds(self, fail_count: int) -> int:
-        raw = (self.cfg.get("retry") or {}).get("compatibility_failure_ladder_s")
-        ladder = []
-        if isinstance(raw, list):
-            for item in raw:
-                try:
-                    seconds = int(item)
-                except Exception:
-                    continue
-                if seconds >= 0:
-                    ladder.append(min(seconds, 86400))
-        if not ladder:
-            ladder = [10, 60, 3600]
+        ladder = self._compat_ladder
         return ladder[min(max(1, fail_count), len(ladder)) - 1]
 
     def _credential_failure_ladder_decision(self, fail_count: int) -> Tuple[int, bool]:
-        raw = (self.cfg.get("retry") or {}).get("credential_failure_ladder_s")
-        ladder = []
-        if isinstance(raw, list):
-            for item in raw:
-                try:
-                    seconds = int(item)
-                except Exception:
-                    continue
-                if seconds >= 0:
-                    ladder.append(min(seconds, 86400))
-        if not ladder:
-            ladder = [3600, 21600, 86400]
+        ladder = self._credential_ladder
         if fail_count <= len(ladder):
             return ladder[fail_count - 1], False
         return ladder[-1], True
@@ -597,22 +704,7 @@ class UpstreamRouter:
         Other providers are only a per-request fallback; later requests can return to the
         high-priority provider once one of its keys becomes available again.
         """
-        retry_cfg = self.cfg.get("retry") or {}
-        raw_ladder = retry_cfg.get("key_failure_ladder_s")
-        if raw_ladder is None:
-            raw_ladder = retry_cfg.get("key_failure_ladder")
-        ladder: List[int] = []
-        if isinstance(raw_ladder, list):
-            for item in raw_ladder:
-                try:
-                    seconds = int(item)
-                except Exception:
-                    continue
-                if seconds >= 0:
-                    ladder.append(min(seconds, 86400))
-        if not ladder:
-            ladder = [10, 60, 3600]
-
+        ladder = self._key_ladder
         if fail_count <= len(ladder):
             return ladder[fail_count - 1], False
         return max(int(fallback_cooldown_s or ladder[-1] or 3600), 3600), True
@@ -813,6 +905,7 @@ class UpstreamRouter:
 
     def _invalidate_snapshot_locked(self) -> None:
         self._snapshot_cache = None
+        self._state_version += 1
 
     def _prune_compatibility_locked(self, now: float) -> None:
         expired = [
@@ -919,10 +1012,12 @@ class UpstreamRouter:
                     "priority_override_active": provider in self._runtime_priorities,
                 }
             compatibility_entries = []
+            compat_counts: Dict[str, int] = {}
             for key, state in self._compatibility_state.items():
                 if state.cooldown_until <= now or len(key) != 6:
                     continue
                 provider, key_hint, canonical_model, provider_model, upstream_format, profile = key
+                compat_counts[provider] = compat_counts.get(provider, 0) + 1
                 compatibility_entries.append(
                     {
                         "provider": provider,
@@ -936,9 +1031,7 @@ class UpstreamRouter:
                     }
                 )
             for provider, item in providers.items():
-                item["compatibility_circuit_count"] = sum(
-                    1 for entry in compatibility_entries if entry["provider"] == provider
-                )
+                item["compatibility_circuit_count"] = compat_counts.get(provider, 0)
             active_compatibility = [entry["cooldown_remaining_s"] for entry in compatibility_entries]
             result = {
                 "providers": providers,
@@ -1060,9 +1153,12 @@ class UpstreamRouter:
     # ---------------------------------------------------------------------
     # internal
     # ---------------------------------------------------------------------
-    def _provider_supports_with_cache(self, provider: str, model: str, manual_filter_active: bool) -> bool:
+    def _provider_supports_with_cache(
+        self, provider: str, model: str, manual_filter_active: bool, *, _refresh: bool = True
+    ) -> bool:
         """Cache discovery-derived support until the model registry version changes."""
-        self._refresh_model_caches()
+        if _refresh:
+            self._refresh_model_caches()
         cache_key = (
             self._model_cache_version,
             str(provider),
@@ -1082,8 +1178,11 @@ class UpstreamRouter:
         self._provider_support_cache[cache_key] = bool(supported)
         return bool(supported)
 
-    def _provider_model_candidates(self, provider: str, canonical_model: str) -> Tuple[str, ...]:
-        self._refresh_model_caches()
+    def _provider_model_candidates(
+        self, provider: str, canonical_model: str, *, _refresh: bool = True
+    ) -> Tuple[str, ...]:
+        if _refresh:
+            self._refresh_model_caches()
         cache_key = (self._model_cache_version, str(provider), str(canonical_model))
         cached = self._provider_model_candidates_cache.get(cache_key)
         if cached is not None:
@@ -1103,8 +1202,11 @@ class UpstreamRouter:
         provider: str,
         canonical_model: str,
         provider_model: str,
+        *,
+        _refresh: bool = True,
     ) -> Tuple[Tuple[int, str, str, bool], ...]:
-        self._refresh_model_caches()
+        if _refresh:
+            self._refresh_model_caches()
         cache_key = (
             self._model_cache_version,
             str(provider),
@@ -1175,6 +1277,11 @@ class UpstreamRouter:
             old_runtime_priorities = dict(old_router._runtime_priorities)
             old_runtime_weights = dict(old_router._runtime_weights)
             old_health_scores = dict(old_router._health_scores)
+            old_live_metrics = {
+                str(p): dict(m)
+                for p, m in getattr(old_router, "_live_metrics", {}).items()
+                if isinstance(m, dict)
+            }
         with self._lock:
             for p, ps in old_providers.items():
                 if p in providers_cfg:
@@ -1220,6 +1327,10 @@ class UpstreamRouter:
             self._runtime_priorities.update(old_runtime_priorities)
             self._runtime_weights.update(old_runtime_weights)
             self._health_scores = old_health_scores
+            for p, m in old_live_metrics.items():
+                if p in providers_cfg:
+                    self._live_metrics[p] = m
+            self._routing_order_version += 1
             self._prune_compatibility_locked(time.time())
             self._invalidate_snapshot_locked()
 
@@ -1376,6 +1487,7 @@ class UpstreamRouter:
         ``ProxyObservability.provider_health_scores()``.
         """
         self._health_scores = scores or {}
+        self._routing_order_version += 1
 
     def update_provider_priority(self, provider: str, priority: int) -> None:
         """Hot-update a single provider's priority without rebuilding Router.
@@ -1385,12 +1497,14 @@ class UpstreamRouter:
         """
         with self._lock:
             self._runtime_priorities[str(provider)] = int(priority)
+            self._routing_order_version += 1
             self._invalidate_snapshot_locked()
 
     def update_provider_weight(self, provider: str, weight: int) -> None:
         """Hot-update a single provider's weight (used in weighted_rr mode)."""
         with self._lock:
             self._runtime_weights[str(provider)] = max(1, int(weight))
+            self._routing_order_version += 1
             self._invalidate_snapshot_locked()
 
     def clear_runtime_overrides(self, provider: Optional[str] = None) -> None:
@@ -1406,29 +1520,42 @@ class UpstreamRouter:
             else:
                 self._runtime_priorities.pop(str(provider), None)
                 self._runtime_weights.pop(str(provider), None)
+            self._routing_order_version += 1
             self._invalidate_snapshot_locked()
 
     def _auto_adjusted_priority(self, provider: str, base_priority: int) -> int:
-        """Adjust provider priority based on health scores for auto mode.
+        """Adjust provider priority based on health scores and live inline EWMA.
 
         Penalty tiers:
         - score >= 75 → no penalty (healthy)
         - score 50–74 → −5  (minor degradation)
         - score 25–49 → −10 (significant degradation)
         - score < 25  → −20 (severe degradation)
+        Plus immediate inline EWMA demotion when recent requests fail or stall.
         """
+        penalty = 0
         score_data = (self._health_scores.get("providers") or {}).get(provider)
-        if not isinstance(score_data, dict):
-            return base_priority
-        score = int(score_data.get("score", 100) or 100)
-        if score >= 75:
-            return base_priority
-        elif score >= 50:
-            return base_priority - 5
-        elif score >= 25:
-            return base_priority - 10
-        else:
-            return base_priority - 20
+        if isinstance(score_data, dict):
+            score = int(score_data.get("score", 100) or 100)
+            if score < 25:
+                penalty = 20
+            elif score < 50:
+                penalty = 10
+            elif score < 75:
+                penalty = 5
+        lm = self._live_metrics.get(provider)
+        if isinstance(lm, dict) and lm.get("samples", 0.0) >= 2.0 and (time.time() - lm.get("updated_at", 0.0)) < 300.0:
+            ewma_err = float(lm.get("ewma_err", 0.0))
+            ewma_ttfb = float(lm.get("ewma_ttfb_ms", 0.0))
+            if ewma_err >= 0.5:
+                penalty += 15
+            elif ewma_err >= 0.35:
+                penalty += 8
+            if ewma_ttfb >= 8000.0:
+                penalty += 10
+            elif ewma_ttfb >= 5000.0:
+                penalty += 5
+        return base_priority - penalty
 
     def _provider_priority(self, provider: str, override: Optional[Any] = None) -> int:
         if override is not None:
@@ -1774,6 +1901,97 @@ class UpstreamRouter:
                 )
         return path
 
+    def _select_key_from_snapshot(
+        self,
+        provider: str,
+        *,
+        upstream_format: str = "chat_completions",
+        provider_model: str = "",
+        canonical_model: str = "",
+        seen_candidates: Optional[set] = None,
+        routing_trace: Any = None,
+        unavail_providers: Dict[str, int],
+        unavail_keys: Dict[Tuple[str, int], Tuple[str, int]],
+    ) -> Optional[Tuple[int, str, str]]:
+        prov_cd = unavail_providers.get(provider)
+        if prov_cd is not None and routing_trace is None:
+            return None
+
+        candidates = self._prepared_key_candidates(
+            provider, canonical_model, provider_model, _refresh=False
+        )
+        if not candidates:
+            return None
+
+        if prov_cd is not None:
+            # Preserve exact trace order when routing_trace is requested.
+            for index, raw_key, fingerprint, supported in candidates:
+                candidate_id = (provider, index, provider_model, upstream_format)
+                if seen_candidates is not None and candidate_id in seen_candidates:
+                    continue
+                if not supported:
+                    if seen_candidates is not None:
+                        seen_candidates.add(candidate_id)
+                    _record_trace(
+                        routing_trace,
+                        "model_unsupported_by_key",
+                        owner="proxy_routing",
+                        provider=provider,
+                        key_index=index,
+                        key_id=fingerprint[:10],
+                        key_masked=_mask_key(raw_key),
+                        canonical_model=canonical_model,
+                        provider_model=provider_model,
+                        upstream_format=upstream_format,
+                    )
+            _record_trace(
+                routing_trace,
+                "provider_cooldown",
+                provider=provider,
+                cooldown_remaining_s=prov_cd,
+            )
+            return None
+
+        for index, raw_key, fingerprint, supported in candidates:
+            candidate_id = (provider, index, provider_model, upstream_format)
+            if seen_candidates is not None and candidate_id in seen_candidates:
+                continue
+            if not supported:
+                if seen_candidates is not None:
+                    seen_candidates.add(candidate_id)
+                if routing_trace is not None:
+                    _record_trace(
+                        routing_trace,
+                        "model_unsupported_by_key",
+                        owner="proxy_routing",
+                        provider=provider,
+                        key_index=index,
+                        key_id=fingerprint[:10],
+                        key_masked=_mask_key(raw_key),
+                        canonical_model=canonical_model,
+                        provider_model=provider_model,
+                        upstream_format=upstream_format,
+                    )
+                continue
+            unavail = unavail_keys.get((provider, index))
+            if unavail is None and raw_key:
+                return (index, raw_key, fingerprint)
+            if routing_trace is not None and unavail is not None:
+                code, rem = unavail
+                _record_trace(
+                    routing_trace,
+                    code,
+                    cooldown_remaining_s=rem,
+                    provider=provider,
+                    key_index=index,
+                    key_id=fingerprint[:10],
+                    key_masked=_mask_key(raw_key),
+                    canonical_model=canonical_model,
+                    provider_model=provider_model,
+                    upstream_format=upstream_format,
+                )
+        return None
+
     def _select_key(
         self,
         provider: str,
@@ -1884,7 +2102,7 @@ class UpstreamRouter:
                     return True
         return False
 
-    def _provider_formats(self, provider: str) -> Dict[str, Dict[str, Any]]:
+    def _compute_provider_formats(self, provider: str) -> Dict[str, Dict[str, Any]]:
         pcfg = (self.cfg.get("providers") or {}).get(provider) or {}
         raw_formats = pcfg.get("formats")
         if isinstance(raw_formats, dict):
@@ -1897,6 +2115,14 @@ class UpstreamRouter:
             "responses": {"enabled": False, "path": "/v1/responses"},
             "anthropic_messages": {"enabled": False, "path": "/v1/messages"},
         }
+
+    def _provider_formats(self, provider: str) -> Dict[str, Dict[str, Any]]:
+        cached = self._provider_formats_cache.get(provider)
+        if cached is not None:
+            return cached
+        res = self._compute_provider_formats(provider)
+        self._provider_formats_cache[provider] = res
+        return res
 
     def _supported_formats(self, provider: str, format_order: List[str]) -> List[str]:
         formats = self._provider_formats(provider)
@@ -1952,8 +2178,13 @@ class UpstreamRouter:
                 configured_ua = configured_ua or str(headers.get(header_name) or "").strip()
                 headers.pop(header_name, None)
         header_names_lower = {str(k).lower() for k in headers}
+        headers["Content-Type"] = "application/json"
+        if upstream_format == GOOGLE_NATIVE_FORMAT and "authorization" not in header_names_lower:
+            headers.pop("Authorization", None)
         fwd_list = tuple(str(h) for h in (pcfg.get("forward_client_headers") or []) if str(h))
         provider_ua = str(pcfg.get("user_agent") or "").strip()
+        default_ua = provider_ua or configured_ua or "Mozilla/5.0"
+        headers["User-Agent"] = default_ua
         cached = (url, headers, header_names_lower, fwd_list, configured_ua, provider_ua)
         if len(self._attempt_static_cache) > 512:
             with self._lock:
@@ -1977,52 +2208,44 @@ class UpstreamRouter:
         proxy 优先级：key.proxy > provider.proxy > 全局 proxy > None（直连）。
         内网/单标签主机（docker 服务名等）自动绕过代理直连（NO_PROXY 惯例）。
         client_headers: 客户端原始请求头，按 provider 的 forward_client_headers 白名单透传。"""
-        pcfg = (self.cfg.get("providers") or {}).get(provider) or {}
-        url, base_headers, header_names_lower, fwd_list, configured_ua, provider_ua = (
+        url, base_headers, header_names_lower, fwd_list, _configured_ua, provider_ua = (
             self._attempt_static_details(provider, upstream_format)
         )
 
         headers = dict(base_headers)
-        if client_headers and fwd_list:
-            for hdr_name in fwd_list:
-                hdr_key = str(hdr_name).lower()
-                # 不覆盖已在静态 headers 中显式配置的值
-                if hdr_key not in header_names_lower:
-                    value = client_headers.get(hdr_name) or client_headers.get(hdr_name.title())
-                    if value:
-                        headers[hdr_name] = value
+        if client_headers:
+            if fwd_list:
+                for hdr_name in fwd_list:
+                    if str(hdr_name).lower() not in header_names_lower:
+                        value = client_headers.get(hdr_name) or client_headers.get(hdr_name.title())
+                        if value:
+                            headers[hdr_name] = value
+            if not provider_ua:
+                client_ua = client_headers.get("User-Agent") or client_headers.get("user-agent")
+                if client_ua:
+                    headers["User-Agent"] = client_ua
 
-        headers["Content-Type"] = "application/json"
         if upstream_format == GOOGLE_NATIVE_FORMAT:
-            # generativelanguage.googleapis.com authenticates API keys via
-            # x-goog-api-key; keep an explicitly configured Authorization.
             if "x-goog-api-key" not in header_names_lower:
                 headers["x-goog-api-key"] = key
-            if "authorization" not in header_names_lower:
-                headers.pop("Authorization", None)
         else:
             headers["Authorization"] = f"Bearer {key}"
-        # User-Agent 优先级：provider.user_agent > 客户端 User-Agent > provider.headers/default。
-        client_ua = None
-        if client_headers:
-            client_ua = (
-                client_headers.get("User-Agent")
-                or client_headers.get("user-agent")
-            )
-        if provider_ua:
-            headers["User-Agent"] = provider_ua
-        elif client_ua:
-            headers["User-Agent"] = client_ua
-        else:
-            headers["User-Agent"] = configured_ua or "Mozilla/5.0"
 
-        key_entry = None
-        keys = pcfg.get("keys") or []
-        if key_index is not None and 0 <= key_index < len(keys):
-            key_entry = keys[key_index]
-        # 内网/单标签主机（docker 服务名等）绕过代理直连——公网出口代理无法
-        # 回源 docker 内嵌 DNS，会 502；详见 proxy_utils.should_bypass_proxy。
-        proxy_url = resolve_upstream_proxy(url, key_proxy(key_entry), pcfg.get("proxy"), self.cfg.get("proxy"))
+        key_idx_i = -1 if key_index is None else int(key_index)
+        proxy_key = (provider, key_idx_i, upstream_format)
+        proxy_url = self._proxy_cache.get(proxy_key, _UNSET_PROXY)
+        if proxy_url is _UNSET_PROXY:
+            pcfg = (self.cfg.get("providers") or {}).get(provider) or {}
+            key_entry = None
+            keys = pcfg.get("keys") or []
+            if 0 <= key_idx_i < len(keys):
+                key_entry = keys[key_idx_i]
+            # 内网/单标签主机（docker 服务名等）绕过代理直连——公网出口代理无法
+            # 回源 docker 内嵌 DNS，会 502；详见 proxy_utils.should_bypass_proxy。
+            proxy_url = resolve_upstream_proxy(url, key_proxy(key_entry), pcfg.get("proxy"), self.cfg.get("proxy"))
+            if len(self._proxy_cache) >= 2048:
+                self._proxy_cache.clear()
+            self._proxy_cache[proxy_key] = proxy_url
 
         resolved_provider_model = provider_model or model_registry.resolve_provider_model(
             self.cfg, provider, canonical_model

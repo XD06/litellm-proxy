@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import errno
 import json
 import queue
 import socket
@@ -18,9 +19,75 @@ from usage_accounting import empty_usage, has_usage, normalize_usage
 from upstream_client import set_response_read_timeout
 
 
+class ClientDisconnectError(ConnectionError):
+    """Raised when writing SSE output fails because the downstream client disconnected."""
+
+
+_CLIENT_DISCONNECT_ERRNOS = frozenset(
+    code
+    for name in ("EPIPE", "ECONNRESET", "ECONNABORTED", "ENOTCONN", "ESHUTDOWN", "WSAECONNABORTED", "WSAECONNRESET", "WSAESHUTDOWN")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def _is_client_write_disconnect(exc: BaseException) -> bool:
+    if isinstance(exc, ClientDisconnectError):
+        return True
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    if isinstance(exc, OSError):
+        err_no = getattr(exc, "errno", None)
+        win_err = getattr(exc, "winerror", None)
+        if err_no in _CLIENT_DISCONNECT_ERRNOS or win_err in (10053, 10054, 10058):
+            return True
+    return False
+
+
+class _ClientWriteGuard:
+    """Wrap downstream wfile so client socket disconnects raise ClientDisconnectError
+    instead of being caught as upstream stream interruptions.
+    """
+    __slots__ = ("_wfile",)
+
+    def __init__(self, wfile):
+        self._wfile = wfile
+
+    def write(self, data: bytes):
+        try:
+            return self._wfile.write(data)
+        except Exception as exc:
+            if _is_client_write_disconnect(exc):
+                raise ClientDisconnectError(str(exc)) from exc
+            raise
+
+    def flush(self):
+        try:
+            return self._wfile.flush()
+        except Exception as exc:
+            if _is_client_write_disconnect(exc):
+                raise ClientDisconnectError(str(exc)) from exc
+            raise
+
+    def force_flush(self):
+        fn = getattr(self._wfile, "force_flush", None)
+        try:
+            if fn is not None:
+                return fn()
+            return self._wfile.flush()
+        except Exception as exc:
+            if _is_client_write_disconnect(exc):
+                raise ClientDisconnectError(str(exc)) from exc
+            raise
+
+
+def _wrap_client_writer(wfile):
+    if isinstance(wfile, (BufferedSSEWriter, _ClientWriteGuard)):
+        return wfile
+    return _ClientWriteGuard(wfile)
+
+
 _PREFETCH_POOL = None
 _PREFETCH_POOL_LOCK = threading.Lock()
-_PREFETCH_POOL_USAGE_COUNT = 0
 
 
 def _persist_streamed_response(context: Optional[ConversionContext], response: Dict[str, Any]) -> None:
@@ -49,28 +116,22 @@ def _notify_conversion_error(callback: Optional[Callable[[ConversionError], None
         pass
 
 def _get_prefetch_pool():
-    global _PREFETCH_POOL, _PREFETCH_POOL_USAGE_COUNT
+    global _PREFETCH_POOL
+    if _PREFETCH_POOL is not None:
+        return _PREFETCH_POOL
     with _PREFETCH_POOL_LOCK:
         if _PREFETCH_POOL is None:
             import concurrent.futures
             _PREFETCH_POOL = concurrent.futures.ThreadPoolExecutor(
-                max_workers=20,  # Reduced from 50 to limit resource usage
+                max_workers=20,
                 thread_name_prefix="prefetch"
             )
-        _PREFETCH_POOL_USAGE_COUNT += 1
         return _PREFETCH_POOL
 
+
 def _release_prefetch_pool():
-    """Release a reference to the prefetch pool and close if no longer used."""
-    global _PREFETCH_POOL, _PREFETCH_POOL_USAGE_COUNT
-    with _PREFETCH_POOL_LOCK:
-        _PREFETCH_POOL_USAGE_COUNT = max(0, _PREFETCH_POOL_USAGE_COUNT - 1)
-        if _PREFETCH_POOL_USAGE_COUNT == 0 and _PREFETCH_POOL is not None:
-            try:
-                _PREFETCH_POOL.shutdown(wait=False)
-            except Exception:
-                pass  # Best effort cleanup
-            _PREFETCH_POOL = None
+    """Keep the persistent prefetch pool warm across sequential requests."""
+    return None
 
 
 class BufferedSSEWriter:
@@ -79,35 +140,64 @@ class BufferedSSEWriter:
         self._flush_interval_s = max(0, flush_interval_ms) / 1000.0 if flush_interval_ms else 0
         self._flush_bytes = max(0, flush_bytes) if flush_bytes else 0
         self._buf_len = 0
-        self._last_flush_time = time.time()
+        self._chunks: list[bytes] = []
+        self._last_flush_time = time.monotonic()
         self._batch_mode = (self._flush_interval_s > 0 or self._flush_bytes > 0)
 
     def write(self, data: bytes):
-        self._wfile.write(data)
         if self._batch_mode:
+            self._chunks.append(data)
             self._buf_len += len(data)
+            return
+        try:
+            self._wfile.write(data)
+        except Exception as exc:
+            if _is_client_write_disconnect(exc):
+                raise ClientDisconnectError(str(exc)) from exc
+            raise
 
     def flush(self):
         if not self._batch_mode:
-            self._wfile.flush()
+            try:
+                self._wfile.flush()
+            except Exception as exc:
+                if _is_client_write_disconnect(exc):
+                    raise ClientDisconnectError(str(exc)) from exc
+                raise
             return
 
         should_flush = False
         if self._flush_bytes > 0 and self._buf_len >= self._flush_bytes:
             should_flush = True
         elif self._flush_interval_s > 0:
-            now = time.time()
-            if now - self._last_flush_time >= self._flush_interval_s:
+            if time.monotonic() - self._last_flush_time >= self._flush_interval_s:
                 should_flush = True
 
         if should_flush:
             self.force_flush()
 
     def force_flush(self):
-        if not self._batch_mode or self._buf_len > 0:
-            self._wfile.flush()
+        if not self._batch_mode:
+            try:
+                self._wfile.flush()
+            except Exception as exc:
+                if _is_client_write_disconnect(exc):
+                    raise ClientDisconnectError(str(exc)) from exc
+                raise
+            return
+        if self._chunks or self._buf_len > 0:
+            payload = b"".join(self._chunks) if len(self._chunks) > 1 else (self._chunks[0] if self._chunks else b"")
+            self._chunks.clear()
             self._buf_len = 0
-            self._last_flush_time = time.time()
+            self._last_flush_time = time.monotonic()
+            try:
+                if payload:
+                    self._wfile.write(payload)
+                self._wfile.flush()
+            except Exception as exc:
+                if _is_client_write_disconnect(exc):
+                    raise ClientDisconnectError(str(exc)) from exc
+                raise
 
 
 def sse_data_payload(line: str) -> Optional[str]:
@@ -162,26 +252,109 @@ def is_sse_done(payload: Optional[str]) -> bool:
     return payload == "[DONE]"
 
 
-def prefetch_first_stream_line(upstream, timeout_s):
+def prefetch_first_stream_line(upstream, timeout_s, *, client_disconnect_fn=None):
     """Return the first upstream SSE data line, or raise timeout before client headers are sent."""
-    lines = prefetch_initial_stream_lines(upstream, timeout_s, preserve_skipped=False)
+    lines = prefetch_initial_stream_lines(
+        upstream,
+        timeout_s,
+        preserve_skipped=False,
+        client_disconnect_fn=client_disconnect_fn,
+    )
     return lines[0] if lines else None
 
 
-def prefetch_initial_stream_lines(upstream, timeout_s, preserve_skipped=True, *, max_skipped_lines=None, max_skipped_bytes=None):
+def prefetch_initial_stream_lines(
+    upstream,
+    timeout_s,
+    preserve_skipped=True,
+    *,
+    max_skipped_lines=None,
+    max_skipped_bytes=None,
+    client_disconnect_fn=None,
+):
     """Return lines read up to the first SSE data line for native pass-through.
 
-    When ``preserve_skipped`` is True, comment/empty/non-data lines before the
-    first data line are buffered so they can be replayed to the client. To
-    prevent a pathological upstream (infinite comments/keepalives, no data
-    event) from consuming unbounded memory and a prefetch thread, the buffered
-    prelude is bounded by ``max_skipped_lines`` and ``max_skipped_bytes``. If
-    either bound is hit before a data line arrives, the upstream is closed and
-    a socket.timeout is raised so the caller fails before client headers are
-    sent. ``None``/non-positive bounds disable that limit (backwards compatible).
+    Uses direct socket timeout on the handler thread when the underlying socket
+    supports ``set_response_read_timeout``, avoiding per-request ThreadPoolExecutor
+    overhead and enabling responsive client-disconnect polling. Falls back to the
+    persistent prefetch thread pool for mock/test streams without sockets.
     """
     if not timeout_s or timeout_s <= 0:
         return []
+
+    timeout_f = float(timeout_s)
+    initial_slice = min(timeout_f, 1.5) if client_disconnect_fn is not None else timeout_f
+    if set_response_read_timeout(upstream, initial_slice):
+        deadline = time.monotonic() + timeout_f
+        initial = []
+        skipped_count = 0
+        skipped_bytes = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                raise socket.timeout(f"first stream event timeout after {timeout_s}s")
+            step_timeout = min(remaining, 1.5) if client_disconnect_fn is not None else remaining
+            set_response_read_timeout(upstream, max(0.05, step_timeout))
+            try:
+                raw = upstream.readline()
+            except socket.timeout:
+                if client_disconnect_fn is not None and client_disconnect_fn():
+                    try:
+                        upstream.close()
+                    except Exception:
+                        pass
+                    raise ClientDisconnectError("client disconnected before first stream event")
+                if time.monotonic() < deadline:
+                    continue
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                raise socket.timeout(f"first stream event timeout after {timeout_s}s")
+            if not raw:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                if client_disconnect_fn is not None and client_disconnect_fn():
+                    raise ClientDisconnectError("client disconnected before first stream event")
+                raise socket.timeout("upstream closed before first stream event")
+            line = raw.decode("utf-8", errors="replace").strip()
+            data_payload = sse_data_payload(line)
+            if (
+                not line
+                or line.startswith(":")
+                or data_payload is None
+                or not str(data_payload).strip()
+                or is_sse_done(str(data_payload).strip())
+            ):
+                if preserve_skipped:
+                    initial.append(raw)
+                    skipped_count += 1
+                    skipped_bytes += len(raw)
+                    if max_skipped_lines is not None and max_skipped_lines > 0 and skipped_count > max_skipped_lines:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            pass
+                        raise socket.timeout(
+                            f"stream prefetch exceeded max_skipped_lines={max_skipped_lines} before first data event"
+                        )
+                    if max_skipped_bytes is not None and max_skipped_bytes > 0 and skipped_bytes > max_skipped_bytes:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            pass
+                        raise socket.timeout(
+                            f"stream prefetch exceeded max_skipped_bytes={max_skipped_bytes} before first data event"
+                        )
+                continue
+            initial.append(raw)
+            return initial if preserve_skipped else [raw]
 
     q = queue.Queue(maxsize=1)
 
@@ -227,15 +400,13 @@ def prefetch_initial_stream_lines(upstream, timeout_s, preserve_skipped=True, *,
 
     _get_prefetch_pool().submit(read_first_line)
     try:
-        item = q.get(timeout=float(timeout_s))
+        item = q.get(timeout=timeout_f)
     except queue.Empty:
         try:
             upstream.close()
         except Exception:
             pass
         raise socket.timeout(f"first stream event timeout after {timeout_s}s")
-    finally:
-        _release_prefetch_pool()
 
     if isinstance(item, Exception):
         raise item
@@ -256,11 +427,13 @@ def relay_sse_stream(
 
     On upstream interruption *after* bytes have been written to the client,
     sends a format-appropriate error/close event and returns ``None`` so the
-    caller can record the interruption.  Returns the accumulated usage dict
-    on success.
+    caller can record the interruption. Raises ``ClientDisconnectError`` if
+    writing to the client fails because the client disconnected. Returns the
+    accumulated usage dict on success.
     """
     usage = empty_usage()
     timeout_switched = False
+    is_responses_persist = client_format == "responses" and conversion_context is not None
 
     # If wfile is already a BufferedSSEWriter (created by the caller with
     # user-configured flush policy), use it directly to avoid double buffering
@@ -279,8 +452,10 @@ def relay_sse_stream(
             buffered_writer.write(raw)
             buffered_writer.flush()  # Uses intelligent buffering
             if collect_usage:
-                usage = _merge_usage(usage, _usage_from_sse_line(raw))
-            if client_format == "responses" and conversion_context is not None:
+                line_usage = _usage_from_sse_line(raw)
+                if line_usage is not None:
+                    usage = _merge_usage(usage, line_usage)
+            if is_responses_persist:
                 _persist_native_responses_line(raw, conversion_context)
         for raw in upstream:
             if not timeout_switched and read_timeout_s:
@@ -289,9 +464,13 @@ def relay_sse_stream(
             buffered_writer.write(raw)
             buffered_writer.flush()  # Uses intelligent buffering
             if collect_usage:
-                usage = _merge_usage(usage, _usage_from_sse_line(raw))
-            if client_format == "responses" and conversion_context is not None:
+                line_usage = _usage_from_sse_line(raw)
+                if line_usage is not None:
+                    usage = _merge_usage(usage, line_usage)
+            if is_responses_persist:
                 _persist_native_responses_line(raw, conversion_context)
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -317,6 +496,8 @@ def relay_sse_stream(
 
 
 def _persist_native_responses_line(raw: bytes, context: ConversionContext) -> None:
+    if b"response.completed" not in raw:
+        return
     try:
         line = raw.decode("utf-8", errors="replace").strip()
         data = sse_data_payload(line)
@@ -332,53 +513,94 @@ def _persist_native_responses_line(raw: bytes, context: ConversionContext) -> No
         return
 
 
-def _usage_from_sse_line(raw: bytes) -> Dict[str, int]:
+def _usage_from_sse_line(raw: bytes) -> Optional[Dict[str, int]]:
     if b'"usage"' not in raw:
-        return empty_usage()
-    try:
-        line = raw.decode("utf-8", errors="replace").strip()
-    except Exception:
-        return empty_usage()
-    data = sse_data_payload(line)
-    if data is None:
-        return empty_usage()
-    if not data or is_sse_done(data):
-        return empty_usage()
+        return None
+    stripped = raw.strip()
+    if not stripped.startswith(b"data:"):
+        return None
+    data = stripped[5:]
+    if data.startswith(b" "):
+        data = data[1:]
+    data = data.strip()
+    if not data or data == b"[DONE]":
+        return None
     try:
         payload = json.loads(data)
-    except json.JSONDecodeError:
-        return empty_usage()
+    except (ValueError, UnicodeDecodeError):
+        return None
     return _usage_from_sse_payload(payload)
+
+
+def _merge_usage_fast(current_norm: Optional[Dict[str, int]], candidate: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(candidate, dict) or not candidate:
+        return current_norm
+    cand_norm = normalize_usage(candidate)
+    if (
+        cand_norm["input_tokens"] <= 0
+        and cand_norm["output_tokens"] <= 0
+        and cand_norm["total_tokens"] <= 0
+    ):
+        return current_norm
+    if current_norm is None:
+        return cand_norm
+    merged = {
+        "input_tokens": max(current_norm["input_tokens"], cand_norm["input_tokens"]),
+        "uncached_input_tokens": max(current_norm["uncached_input_tokens"], cand_norm["uncached_input_tokens"]),
+        "cached_input_tokens": max(current_norm["cached_input_tokens"], cand_norm["cached_input_tokens"]),
+        "cache_write_tokens": max(current_norm["cache_write_tokens"], cand_norm["cache_write_tokens"]),
+        "output_tokens": max(current_norm["output_tokens"], cand_norm["output_tokens"]),
+        "reasoning_tokens": max(current_norm["reasoning_tokens"], cand_norm["reasoning_tokens"]),
+        "total_tokens": 0,
+    }
+    in_tok = max(
+        merged["input_tokens"],
+        merged["uncached_input_tokens"] + merged["cached_input_tokens"] + merged["cache_write_tokens"],
+    )
+    merged["input_tokens"] = in_tok
+    merged["total_tokens"] = in_tok + merged["output_tokens"]
+    return merged
 
 
 def _usage_from_sse_payload(payload: Any) -> Dict[str, int]:
     if not isinstance(payload, dict):
         return empty_usage()
-    candidates = [
-        payload.get("usage"),
-        (payload.get("response") or {}).get("usage") if isinstance(payload.get("response"), dict) else None,
-        (payload.get("message") or {}).get("usage") if isinstance(payload.get("message"), dict) else None,
-    ]
-    usage = empty_usage()
-    for candidate in candidates:
-        usage = _merge_usage(usage, candidate)
-    return usage
+    usage: Optional[Dict[str, int]] = _merge_usage_fast(None, payload.get("usage"))
+    resp = payload.get("response")
+    if isinstance(resp, dict):
+        usage = _merge_usage_fast(usage, resp.get("usage"))
+    msg = payload.get("message")
+    if isinstance(msg, dict):
+        usage = _merge_usage_fast(usage, msg.get("usage"))
+    return usage if usage is not None else empty_usage()
 
 
 def _merge_usage(current: Dict[str, int], candidate: Any) -> Dict[str, int]:
+    if not candidate:
+        return current
     candidate_usage = normalize_usage(candidate)
-    if not has_usage(candidate_usage):
+    if (
+        candidate_usage["input_tokens"] <= 0
+        and candidate_usage["output_tokens"] <= 0
+        and candidate_usage["total_tokens"] <= 0
+    ):
         return current
     normalized_current = normalize_usage(current)
     merged = {
-        key: max(int(normalized_current.get(key) or 0), int(candidate_usage.get(key) or 0))
-        for key in empty_usage()
+        "input_tokens": max(normalized_current["input_tokens"], candidate_usage["input_tokens"]),
+        "uncached_input_tokens": max(normalized_current["uncached_input_tokens"], candidate_usage["uncached_input_tokens"]),
+        "cached_input_tokens": max(normalized_current["cached_input_tokens"], candidate_usage["cached_input_tokens"]),
+        "cache_write_tokens": max(normalized_current["cache_write_tokens"], candidate_usage["cache_write_tokens"]),
+        "output_tokens": max(normalized_current["output_tokens"], candidate_usage["output_tokens"]),
+        "reasoning_tokens": max(normalized_current["reasoning_tokens"], candidate_usage["reasoning_tokens"]),
+        "total_tokens": 0,
     }
-    merged["input_tokens"] = max(
+    in_tok = max(
         merged["input_tokens"],
         merged["uncached_input_tokens"] + merged["cached_input_tokens"] + merged["cache_write_tokens"],
     )
-    merged["total_tokens"] = merged["input_tokens"] + merged["output_tokens"]
+    merged["input_tokens"] = in_tok
+    merged["total_tokens"] = in_tok + merged["output_tokens"]
     return merged
 
 
@@ -393,9 +615,10 @@ def stream_openai_sse_to_anthropic(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream OpenAI SSE and write Anthropic SSE events chunk by chunk."""
+    wfile = _wrap_client_writer(wfile)
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-    reasoning_buf = ""
-    content_buf = ""
+    reasoning_chunks: list[str] = []
+    content_chunks: list[str] = []
     tool_calls_buf = {}
     tool_registry = ToolCallRegistry(conversion_context)
     tool_block_idx = {}
@@ -406,11 +629,12 @@ def stream_openai_sse_to_anthropic(
     thinking_emitted = False
     text_open = False
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def sse(event, data):
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+        )
 
     sse(
         "message_start",
@@ -454,7 +678,7 @@ def stream_openai_sse_to_anthropic(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
 
@@ -491,7 +715,7 @@ def stream_openai_sse_to_anthropic(
                 # Chat reasoning has no reusable Anthropic signature. Exposing
                 # it as a thinking block would make the next Claude turn
                 # invalid, so retain it only for diagnostics.
-                reasoning_buf += r
+                reasoning_chunks.append(r)
 
             c = delta.get("content", "")
             if c:
@@ -509,7 +733,7 @@ def stream_openai_sse_to_anthropic(
                         },
                     )
                     text_open = True
-                content_buf += c
+                content_chunks.append(c)
                 sse(
                     "content_block_delta",
                     {
@@ -537,7 +761,7 @@ def stream_openai_sse_to_anthropic(
                         tool_calls_buf[idx] = {
                             "id": "",
                             "type": "function",
-                            "function": {"name": "", "arguments": ""},
+                            "function": {"name": "", "_arg_chunks": []},
                         }
                     entry = tool_calls_buf[idx]
                     if tc.get("id"):
@@ -553,7 +777,7 @@ def stream_openai_sse_to_anthropic(
                         name=str(entry["function"].get("name") or ""),
                     )
                     if fn.get("arguments"):
-                        entry["function"]["arguments"] += fn["arguments"]
+                        entry["function"]["_arg_chunks"].append(fn["arguments"])
 
                     if idx not in tool_block_idx:
                         tool_block_idx[idx] = block_idx
@@ -586,6 +810,8 @@ def stream_openai_sse_to_anthropic(
             if finish:
                 finish_reason = finish
 
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -619,7 +845,7 @@ def stream_openai_sse_to_anthropic(
     parsed_tool_inputs = {}
     try:
         for idx in sorted(tool_calls_buf):
-            parsed_tool_inputs[idx] = _parse_tool_arguments(tool_calls_buf[idx]["function"]["arguments"])
+            parsed_tool_inputs[idx] = _parse_tool_arguments("".join(tool_calls_buf[idx]["function"]["_arg_chunks"]))
     except ConversionError as exc:
         _notify_conversion_error(on_conversion_error, exc)
         close_all_blocks()
@@ -647,8 +873,8 @@ def stream_openai_sse_to_anthropic(
     wfile.flush()
 
     content_log = []
-    if content_buf:
-        content_log.append({"type": "text", "text": content_buf})
+    if content_chunks:
+        content_log.append({"type": "text", "text": "".join(content_chunks)})
     for idx in sorted(tool_calls_buf):
         tc = tool_calls_buf[idx]
         args = parsed_tool_inputs[idx]
@@ -688,11 +914,12 @@ def stream_openai_sse_to_responses(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Chat Completions SSE and write OpenAI Responses-style SSE events."""
+    wfile = _wrap_client_writer(wfile)
     response_id = f"resp_{uuid.uuid4().hex}"
     message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
     reasoning_item_id = f"rs_{uuid.uuid4().hex[:24]}"
-    content_buf = ""
-    reasoning_buf = ""
+    content_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     tool_calls_buf = {}
     tool_registry = ToolCallRegistry(conversion_context)
     tool_item_ids = {}
@@ -706,7 +933,7 @@ def stream_openai_sse_to_responses(
     text_done = False
     reasoning_done = False
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
     sequence_number = 0
 
     def sse(event, data):
@@ -720,8 +947,9 @@ def stream_openai_sse_to_responses(
             payload["sequence_number"] = sequence_number
         else:
             payload = data
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+        )
 
     def response_obj(status="in_progress", output=None):
         out = {
@@ -778,6 +1006,7 @@ def stream_openai_sse_to_responses(
         if reasoning_output_index is None or reasoning_done:
             return
         reasoning_done = True
+        reasoning_text = "".join(reasoning_chunks)
         sse(
             "response.reasoning_summary_text.done",
             {
@@ -785,7 +1014,7 @@ def stream_openai_sse_to_responses(
                 "item_id": reasoning_item_id,
                 "output_index": reasoning_output_index,
                 "summary_index": 0,
-                "text": reasoning_buf,
+                "text": reasoning_text,
             },
         )
         sse(
@@ -797,7 +1026,7 @@ def stream_openai_sse_to_responses(
                     "id": reasoning_item_id,
                     "type": "reasoning",
                     "status": "completed",
-                    "summary": [{"type": "summary_text", "text": reasoning_buf}],
+                    "summary": [{"type": "summary_text", "text": reasoning_text}],
                 },
             },
         )
@@ -833,6 +1062,7 @@ def stream_openai_sse_to_responses(
         if not text_started or text_done:
             return
         text_done = True
+        content_text = "".join(content_chunks)
         sse(
             "response.output_text.done",
             {
@@ -840,7 +1070,7 @@ def stream_openai_sse_to_responses(
                 "item_id": message_item_id,
                 "output_index": text_output_index,
                 "content_index": 0,
-                "text": content_buf,
+                "text": content_text,
             },
         )
         sse(
@@ -850,7 +1080,7 @@ def stream_openai_sse_to_responses(
                 "item_id": message_item_id,
                 "output_index": text_output_index,
                 "content_index": 0,
-                "part": {"type": "output_text", "text": content_buf},
+                "part": {"type": "output_text", "text": content_text},
             },
         )
         sse(
@@ -862,7 +1092,7 @@ def stream_openai_sse_to_responses(
                     "id": message_item_id,
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": content_buf}],
+                    "content": [{"type": "output_text", "text": content_text}],
                     "status": "completed",
                 },
             },
@@ -892,9 +1122,11 @@ def stream_openai_sse_to_responses(
             entry = tool_calls_buf[idx]
             item_id = tool_item_ids.get(idx) or ensure_tool_started(idx, entry)
             output_index = tool_output_indices.get(idx, idx)
-            args = entry["function"].get("arguments") or ""
+            fn_obj = entry["function"]
+            args = "".join(fn_obj.get("_arg_chunks") or [])
+            fn_obj["arguments"] = args
             state = tool_registry.get(idx)
-            state.update(call_id=str(entry.get("id") or ""), name=str(entry["function"].get("name") or ""))
+            state.update(call_id=str(entry.get("id") or ""), name=str(fn_obj.get("name") or ""))
             if state.arguments != args:
                 state.arguments = args
             state.validate_arguments()
@@ -924,7 +1156,7 @@ def stream_openai_sse_to_responses(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
 
@@ -958,14 +1190,14 @@ def stream_openai_sse_to_responses(
                 finish_reason = finish
 
             reasoning = _chat_delta_reasoning_text(delta)
-            if reasoning and (reasoning.strip() or reasoning_buf):
-                reasoning_buf += reasoning
+            if reasoning and (reasoning.strip() or reasoning_chunks):
+                reasoning_chunks.append(reasoning)
                 emit_reasoning_delta(reasoning)
 
             content = delta.get("content") or ""
             if content:
                 output_index = ensure_text_started()
-                content_buf += content
+                content_chunks.append(content)
                 sse(
                     "response.output_text.delta",
                     {
@@ -981,7 +1213,7 @@ def stream_openai_sse_to_responses(
             for tc in delta.get("tool_calls") or []:
                 idx = int(tc.get("index", 0) or 0)
                 if idx not in tool_calls_buf:
-                    tool_calls_buf[idx] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                    tool_calls_buf[idx] = {"id": "", "type": "function", "function": {"name": "", "_arg_chunks": []}}
                 entry = tool_calls_buf[idx]
                 if tc.get("id"):
                     entry["id"] = tc["id"]
@@ -995,7 +1227,7 @@ def stream_openai_sse_to_responses(
                 item_id = ensure_tool_started(idx, entry)
                 args_chunk = fn.get("arguments") or ""
                 if args_chunk:
-                    entry["function"]["arguments"] += args_chunk
+                    entry["function"]["_arg_chunks"].append(args_chunk)
                     client_delta = state.append_arguments(args_chunk)
                     delta_event = "response.custom_tool_call_input.delta" if state.custom else "response.function_call_arguments.delta"
                     if not client_delta:
@@ -1011,6 +1243,8 @@ def stream_openai_sse_to_responses(
                     )
                     wfile.flush()
 
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -1054,6 +1288,8 @@ def stream_openai_sse_to_responses(
         )
         wfile.flush()
         return None
+    reasoning_full = "".join(reasoning_chunks)
+    content_full = "".join(content_chunks)
     output = []
     for kind, ref in output_order:
         if kind == "reasoning":
@@ -1062,7 +1298,7 @@ def stream_openai_sse_to_responses(
                     "id": reasoning_item_id,
                     "type": "reasoning",
                     "status": "completed",
-                    "summary": [{"type": "summary_text", "text": reasoning_buf}],
+                    "summary": [{"type": "summary_text", "text": reasoning_full}],
                 }
             )
         elif kind == "message":
@@ -1071,7 +1307,7 @@ def stream_openai_sse_to_responses(
                     "id": message_item_id,
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": content_buf}],
+                    "content": [{"type": "output_text", "text": content_full}],
                     "status": "completed",
                 }
             )
@@ -1080,12 +1316,12 @@ def stream_openai_sse_to_responses(
             item_id = tool_item_ids.get(ref) or entry.get("id") or f"call_{uuid.uuid4().hex[:24]}"
             state = tool_registry.get(ref)
             state.update(call_id=str(entry.get("id") or ""), name=str(entry["function"].get("name") or ""))
-            args = entry["function"].get("arguments") or ""
+            args = entry["function"].get("arguments") or "".join(entry["function"].get("_arg_chunks") or [])
             if state.arguments != args:
                 state.arguments = args
             output.append(state.responses_item(status="completed", item_id=item_id))
     completed = response_obj(status="completed", output=output)
-    completed["output_text"] = content_buf
+    completed["output_text"] = content_full
     completed["finish_reason"] = finish_reason or "stop"
     _persist_streamed_response(conversion_context, completed)
     sse("response.completed", {"type": "response.completed", "response": completed})
@@ -1104,11 +1340,12 @@ def stream_anthropic_sse_to_responses(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Anthropic Messages SSE and write OpenAI Responses-style SSE events."""
+    wfile = _wrap_client_writer(wfile)
     response_id = f"resp_{uuid.uuid4().hex}"
     message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
     reasoning_item_id = f"rs_{uuid.uuid4().hex[:24]}"
-    content_buf = ""
-    reasoning_buf = ""
+    content_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     blocks = {}
     tool_registry = ToolCallRegistry(conversion_context)
     tool_item_ids = {}
@@ -1124,7 +1361,7 @@ def stream_anthropic_sse_to_responses(
     reasoning_done = False
     current_event = None
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
     sequence_number = 0
 
     def sse(event, data):
@@ -1135,8 +1372,9 @@ def stream_anthropic_sse_to_responses(
             payload["sequence_number"] = sequence_number
         else:
             payload = data
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+        )
 
     def next_output_index(kind, ref=None):
         output_order.append((kind, ref))
@@ -1194,6 +1432,7 @@ def stream_anthropic_sse_to_responses(
         if reasoning_output_index is None or reasoning_done:
             return
         reasoning_done = True
+        reasoning_text = "".join(reasoning_chunks)
         sse(
             "response.reasoning_summary_text.done",
             {
@@ -1201,7 +1440,7 @@ def stream_anthropic_sse_to_responses(
                 "item_id": reasoning_item_id,
                 "output_index": reasoning_output_index,
                 "summary_index": 0,
-                "text": reasoning_buf,
+                "text": reasoning_text,
             },
         )
         sse(
@@ -1213,7 +1452,7 @@ def stream_anthropic_sse_to_responses(
                     "id": reasoning_item_id,
                     "type": "reasoning",
                     "status": "completed",
-                    "summary": [{"type": "summary_text", "text": reasoning_buf}],
+                    "summary": [{"type": "summary_text", "text": reasoning_text}],
                 },
             },
         )
@@ -1249,6 +1488,7 @@ def stream_anthropic_sse_to_responses(
         if not text_started or text_done:
             return
         text_done = True
+        content_text = "".join(content_chunks)
         sse(
             "response.output_text.done",
             {
@@ -1256,7 +1496,7 @@ def stream_anthropic_sse_to_responses(
                 "item_id": message_item_id,
                 "output_index": text_output_index,
                 "content_index": 0,
-                "text": content_buf,
+                "text": content_text,
             },
         )
         sse(
@@ -1266,7 +1506,7 @@ def stream_anthropic_sse_to_responses(
                 "item_id": message_item_id,
                 "output_index": text_output_index,
                 "content_index": 0,
-                "part": {"type": "output_text", "text": content_buf},
+                "part": {"type": "output_text", "text": content_text},
             },
         )
         sse(
@@ -1278,7 +1518,7 @@ def stream_anthropic_sse_to_responses(
                     "id": message_item_id,
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": content_buf}],
+                    "content": [{"type": "output_text", "text": content_text}],
                     "status": "completed",
                 },
             },
@@ -1311,7 +1551,8 @@ def stream_anthropic_sse_to_responses(
             return
         item_id = tool_item_ids.get(index) or ensure_tool_started(index, block)
         output_index = tool_output_indices.get(index, index)
-        args = block.get("arguments") or ""
+        args = "".join(block.get("_arg_chunks") or []) if "_arg_chunks" in block else (block.get("arguments") or "")
+        block["arguments"] = args
         state = tool_registry.get(index)
         state.update(call_id=str(block.get("id") or ""), name=str(block.get("name") or ""))
         if state.arguments != args:
@@ -1345,7 +1586,7 @@ def stream_anthropic_sse_to_responses(
             finish_tool_if_needed(idx)
 
     def handle_payload(payload):
-        nonlocal content_buf, reasoning_buf, finish_reason
+        nonlocal finish_reason
         if not isinstance(payload, dict):
             return
         event_type = payload.get("type") or current_event
@@ -1386,7 +1627,7 @@ def stream_anthropic_sse_to_responses(
                 text = str(delta.get("text") or "")
                 if text:
                     output_index = ensure_text_started()
-                    content_buf += text
+                    content_chunks.append(text)
                     sse(
                         "response.output_text.delta",
                         {
@@ -1401,14 +1642,14 @@ def stream_anthropic_sse_to_responses(
             elif delta_type == "thinking_delta":
                 text = str(delta.get("thinking") or "")
                 if text:
-                    reasoning_buf += text
+                    reasoning_chunks.append(text)
                     emit_reasoning_delta(text)
             elif delta_type == "input_json_delta":
                 chunk = str(delta.get("partial_json") or "")
                 if chunk:
                     block.setdefault("type", "tool_use")
-                    block.setdefault("arguments", "")
-                    block["arguments"] += chunk
+                    block.setdefault("_arg_chunks", [])
+                    block["_arg_chunks"].append(chunk)
                     state = tool_registry.get(idx)
                     state.update(call_id=str(block.get("id") or ""), name=str(block.get("name") or ""))
                     client_delta = state.append_arguments(chunk)
@@ -1449,7 +1690,7 @@ def stream_anthropic_sse_to_responses(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
 
@@ -1479,6 +1720,8 @@ def stream_anthropic_sse_to_responses(
                 continue
             handle_payload(payload)
 
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -1520,6 +1763,8 @@ def stream_anthropic_sse_to_responses(
         )
         wfile.flush()
         return None
+    reasoning_full = "".join(reasoning_chunks)
+    content_full = "".join(content_chunks)
     output = []
     for kind, ref in output_order:
         if kind == "reasoning":
@@ -1528,7 +1773,7 @@ def stream_anthropic_sse_to_responses(
                     "id": reasoning_item_id,
                     "type": "reasoning",
                     "status": "completed",
-                    "summary": [{"type": "summary_text", "text": reasoning_buf}],
+                    "summary": [{"type": "summary_text", "text": reasoning_full}],
                 }
             )
         elif kind == "message":
@@ -1537,7 +1782,7 @@ def stream_anthropic_sse_to_responses(
                     "id": message_item_id,
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": content_buf}],
+                    "content": [{"type": "output_text", "text": content_full}],
                     "status": "completed",
                 }
             )
@@ -1546,14 +1791,14 @@ def stream_anthropic_sse_to_responses(
             item_id = tool_item_ids.get(ref) or block.get("id") or f"call_{uuid.uuid4().hex[:24]}"
             state = tool_registry.get(ref)
             state.update(call_id=str(block.get("id") or ""), name=str(block.get("name") or ""))
-            args = block.get("arguments") or ""
+            args = ("".join(block.get("_arg_chunks") or []) if "_arg_chunks" in block else (block.get("arguments") or "")) or block.get("arguments") or ""
             if state.arguments != args:
                 state.arguments = args
             output.append(state.responses_item(status="completed", item_id=item_id))
 
     status = "incomplete" if finish_reason == "length" else "completed"
     completed = response_obj(status=status, output=output)
-    completed["output_text"] = content_buf
+    completed["output_text"] = content_full
     completed["finish_reason"] = finish_reason or "stop"
     _persist_streamed_response(conversion_context, completed)
     sse("response.completed", {"type": "response.completed", "response": completed})
@@ -1572,6 +1817,7 @@ def stream_responses_sse_to_anthropic(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream OpenAI Responses SSE and write Anthropic Messages-style SSE events."""
+    wfile = _wrap_client_writer(wfile)
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
     items = {}
     item_order = []
@@ -1583,17 +1829,14 @@ def stream_responses_sse_to_anthropic(
     open_block = None
     text_or_tool_seen = False
     first_byte_received = False
-    stream_start_time = time.time()
-    # Global accumulators for all text/reasoning emitted via deltas across all
-    # items.  Used by the duplicate-guard in finalize_item / output_text.done to
-    # detect when content was already streamed (e.g. when upstream item IDs are
-    # inconsistent between delta and done events).
-    _anthropic_text_buf = ""
-    _anthropic_reasoning_buf = ""
+    stream_start_time = time.monotonic()
+    _anthropic_text_chunks: list[str] = []
+    _anthropic_reasoning_chunks: list[str] = []
 
     def sse(event, data):
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+        )
 
     def merge_usage(candidate):
         nonlocal usage
@@ -1668,22 +1911,21 @@ def stream_responses_sse_to_anthropic(
         return "\n".join([part for part in parts if part])
 
     def emit_reasoning(text, item):
-        nonlocal _anthropic_reasoning_buf
         if not text:
             return
         # Responses reasoning summaries have no reusable Anthropic signature.
         # Keep them in the internal log, but never forge a thinking block.
-        item["thinking"] = (item.get("thinking") or "") + text
-        _anthropic_reasoning_buf += text
+        item.setdefault("_thinking_chunks", []).append(text)
+        _anthropic_reasoning_chunks.append(text)
 
     def emit_text(text, item):
-        nonlocal text_or_tool_seen, _anthropic_text_buf
+        nonlocal text_or_tool_seen
         if not text:
             return
         text_or_tool_seen = True
-        _anthropic_text_buf += text
+        _anthropic_text_chunks.append(text)
         idx = ensure_block("text", item)
-        item["text"] = (item.get("text") or "") + text
+        item.setdefault("_text_chunks", []).append(text)
         sse(
             "content_block_delta",
             {
@@ -1700,7 +1942,7 @@ def stream_responses_sse_to_anthropic(
             return
         text_or_tool_seen = True
         idx = ensure_block("tool", item)
-        item["arguments"] = (item.get("arguments") or "") + chunk
+        item.setdefault("_arg_chunks", []).append(chunk)
         sse(
             "content_block_delta",
             {
@@ -1731,19 +1973,19 @@ def stream_responses_sse_to_anthropic(
 
         item_type = existing.get("type")
         if item_type == "reasoning":
-            if not existing.get("thinking"):
+            if not existing.get("thinking") and not existing.get("_thinking_chunks"):
                 reasoning_text = reasoning_from_item(existing)
-                if reasoning_text and not _already_streamed(_anthropic_reasoning_buf, reasoning_text):
+                if reasoning_text and not _already_streamed(_anthropic_reasoning_chunks, reasoning_text):
                     emit_reasoning(reasoning_text, existing)
             close_open_block()
         elif item_type == "message":
-            if not existing.get("text"):
+            if not existing.get("text") and not existing.get("_text_chunks"):
                 text = text_from_response_content(existing)
-                if text and not _already_streamed(_anthropic_text_buf, text):
+                if text and not _already_streamed(_anthropic_text_chunks, text):
                     emit_text(text, existing)
             close_open_block()
         elif item_type == "function_call":
-            args = existing.get("arguments") or ""
+            args = "".join(existing.get("_arg_chunks") or []) if existing.get("_arg_chunks") else (existing.get("arguments") or "")
             if args and not existing.get("_arguments_streamed"):
                 emit_tool_args(args, existing)
             close_open_block()
@@ -1775,9 +2017,9 @@ def stream_responses_sse_to_anthropic(
             return
         if event_type == "response.output_text.done":
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "message"}) or {}
-            if not item.get("text"):
+            if not item.get("text") and not item.get("_text_chunks"):
                 text = str(payload.get("text") or "")
-                if text and not _already_streamed(_anthropic_text_buf, text):
+                if text and not _already_streamed(_anthropic_text_chunks, text):
                     emit_text(text, item)
             close_open_block()
             return
@@ -1795,9 +2037,9 @@ def stream_responses_sse_to_anthropic(
             "response.reasoning_text.done",
         ):
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "reasoning"}) or {}
-            if not item.get("thinking"):
+            if not item.get("thinking") and not item.get("_thinking_chunks"):
                 reasoning_text = _responses_reasoning_text_from_payload(payload)
-                if reasoning_text and not _already_streamed(_anthropic_reasoning_buf, reasoning_text):
+                if reasoning_text and not _already_streamed(_anthropic_reasoning_chunks, reasoning_text):
                     emit_reasoning(reasoning_text, item)
             close_open_block()
             return
@@ -1808,7 +2050,7 @@ def stream_responses_sse_to_anthropic(
             return
         if event_type == "response.function_call_arguments.done":
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "function_call"}) or {}
-            if not item.get("arguments"):
+            if not item.get("arguments") and not item.get("_arg_chunks"):
                 emit_tool_args(str(payload.get("arguments") or ""), item)
             close_open_block()
 
@@ -1839,7 +2081,7 @@ def stream_responses_sse_to_anthropic(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
 
@@ -1869,6 +2111,8 @@ def stream_responses_sse_to_anthropic(
                 continue
             handle_payload(payload)
 
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -1903,7 +2147,8 @@ def stream_responses_sse_to_anthropic(
         for position, item_id in enumerate(item_order):
             item = items.get(item_id) or {}
             if item.get("type") == "function_call":
-                parsed_tool_inputs[item_id] = _parse_tool_arguments(item.get("arguments") or "")
+                args = "".join(item.get("_arg_chunks") or []) if "_arg_chunks" in item else (item.get("arguments") or "")
+                parsed_tool_inputs[item_id] = _parse_tool_arguments(args)
     except ConversionError as exc:
         _notify_conversion_error(on_conversion_error, exc)
         close_open_block()
@@ -1930,8 +2175,10 @@ def stream_responses_sse_to_anthropic(
     for item_id in item_order:
         item = items.get(item_id) or {}
         item_type = item.get("type")
-        if item_type == "message" and item.get("text"):
-            content_log.append({"type": "text", "text": item.get("text") or ""})
+        if item_type == "message":
+            msg_text = "".join(item.get("_text_chunks") or []) if "_text_chunks" in item else (item.get("text") or "")
+            if msg_text:
+                content_log.append({"type": "text", "text": msg_text})
         elif item_type == "function_call":
             tool_input = parsed_tool_inputs[item_id]
             content_log.append(
@@ -1965,18 +2212,19 @@ def stream_responses_sse_to_openai_chat(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream OpenAI Responses SSE and write Chat Completions SSE chunks."""
+    wfile = _wrap_client_writer(wfile)
     completion_id = f"chatcmpl_{uuid.uuid4().hex[:24]}"
     created = int(time.time())
     items = {}
     item_order = []
-    content_buf = ""
-    reasoning_buf = ""
+    content_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     usage = empty_usage()
     response_status = "completed"
     finish_reason = None
     current_event = None
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def write_chunk(delta, finish=None):
         chunk = {
@@ -2015,19 +2263,17 @@ def stream_responses_sse_to_openai_chat(
         usage = _merge_usage(usage, candidate)
 
     def emit_reasoning(text, item):
-        nonlocal reasoning_buf
         if not text:
             return
-        reasoning_buf += text
-        item["reasoning_content"] = (item.get("reasoning_content") or "") + text
+        reasoning_chunks.append(text)
+        item.setdefault("_reasoning_chunks", []).append(text)
         write_chunk({"reasoning_content": text})
 
     def emit_text(text, item):
-        nonlocal content_buf
         if not text:
             return
-        content_buf += text
-        item["text"] = (item.get("text") or "") + text
+        content_chunks.append(text)
+        item.setdefault("_text_chunks", []).append(text)
         write_chunk({"content": text})
 
     def ensure_tool_started(item):
@@ -2055,7 +2301,7 @@ def stream_responses_sse_to_openai_chat(
         if not chunk:
             return
         ensure_tool_started(item)
-        item["arguments"] = (item.get("arguments") or "") + chunk
+        item.setdefault("_arg_chunks", []).append(chunk)
         write_chunk(
             {
                 "tool_calls": [
@@ -2100,16 +2346,16 @@ def stream_responses_sse_to_openai_chat(
             existing = remember_item(item) or item
 
         item_type = existing.get("type")
-        if item_type == "reasoning" and not existing.get("reasoning_content"):
+        if item_type == "reasoning" and not existing.get("reasoning_content") and not existing.get("_reasoning_chunks"):
             reasoning_text = reasoning_from_item(existing)
             # Guard: skip if this reasoning was already streamed via deltas
             # (happens when item tracking failed due to id mismatch).
-            if reasoning_text and not _already_streamed(reasoning_buf, reasoning_text):
+            if reasoning_text and not _already_streamed(reasoning_chunks, reasoning_text):
                 emit_reasoning(reasoning_text, existing)
-        elif item_type == "message" and not existing.get("text"):
+        elif item_type == "message" and not existing.get("text") and not existing.get("_text_chunks"):
             text = text_from_response_content(existing)
             # Guard: skip if this text was already streamed via deltas.
-            if text and not _already_streamed(content_buf, text):
+            if text and not _already_streamed(content_chunks, text):
                 emit_text(text, existing)
         elif item_type == "function_call":
             ensure_tool_started(existing)
@@ -2145,9 +2391,9 @@ def stream_responses_sse_to_openai_chat(
             return
         if event_type == "response.output_text.done":
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "message"}) or {}
-            if not item.get("text"):
+            if not item.get("text") and not item.get("_text_chunks"):
                 text = str(payload.get("text") or "")
-                if text and not _already_streamed(content_buf, text):
+                if text and not _already_streamed(content_chunks, text):
                     emit_text(text, item)
             return
         if event_type in (
@@ -2164,9 +2410,9 @@ def stream_responses_sse_to_openai_chat(
             "response.reasoning_text.done",
         ):
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "reasoning"}) or {}
-            if not item.get("reasoning_content"):
+            if not item.get("reasoning_content") and not item.get("_reasoning_chunks"):
                 reasoning_text = _responses_reasoning_text_from_payload(payload)
-                if reasoning_text and not _already_streamed(reasoning_buf, reasoning_text):
+                if reasoning_text and not _already_streamed(reasoning_chunks, reasoning_text):
                     emit_reasoning(reasoning_text, item)
             return
         if event_type == "response.function_call_arguments.delta":
@@ -2176,7 +2422,7 @@ def stream_responses_sse_to_openai_chat(
             return
         if event_type == "response.function_call_arguments.done":
             item = item_by_payload(payload) or remember_item({"id": payload.get("item_id"), "type": "function_call"}) or {}
-            if not item.get("arguments"):
+            if not item.get("arguments") and not item.get("_arg_chunks"):
                 emit_tool_args(str(payload.get("arguments") or ""), item)
 
     try:
@@ -2188,7 +2434,7 @@ def stream_responses_sse_to_openai_chat(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
             line = raw.decode("utf-8", errors="replace").strip()
@@ -2214,6 +2460,8 @@ def stream_responses_sse_to_openai_chat(
             except json.JSONDecodeError:
                 continue
             handle_payload(payload)
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -2230,7 +2478,9 @@ def stream_responses_sse_to_openai_chat(
         for item_id in item_order:
             item = items.get(item_id) or {}
             if item.get("type") == "function_call":
-                _parse_tool_arguments(item.get("arguments") or "")
+                args = "".join(item.get("_arg_chunks") or []) if "_arg_chunks" in item else (item.get("arguments") or "")
+                item["arguments"] = args
+                _parse_tool_arguments(args)
     except ConversionError as exc:
         _notify_conversion_error(on_conversion_error, exc)
         _write_chat_conversion_error(wfile, exc)
@@ -2253,9 +2503,11 @@ def stream_responses_sse_to_openai_chat(
                 "function": {"name": item.get("name") or "unknown", "arguments": item.get("arguments") or ""},
             }
         )
-    message = {"role": "assistant", "content": content_buf}
-    if reasoning_buf:
-        message["reasoning_content"] = reasoning_buf
+    content_full = "".join(content_chunks)
+    reasoning_full = "".join(reasoning_chunks)
+    message = {"role": "assistant", "content": content_full}
+    if reasoning_full:
+        message["reasoning_content"] = reasoning_full
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {
@@ -2279,16 +2531,17 @@ def stream_anthropic_sse_to_openai_chat(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Anthropic Messages SSE and write Chat Completions SSE chunks."""
+    wfile = _wrap_client_writer(wfile)
     completion_id = f"chatcmpl_{uuid.uuid4().hex[:24]}"
     created = int(time.time())
     blocks = {}
-    content_buf = ""
-    reasoning_buf = ""
+    content_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     usage = empty_usage()
     finish_reason = None
     current_event = None
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def write_chunk(delta, finish=None):
         chunk = {
@@ -2306,17 +2559,15 @@ def stream_anthropic_sse_to_openai_chat(
         usage = _merge_usage(usage, candidate)
 
     def emit_reasoning(text):
-        nonlocal reasoning_buf
         if not text:
             return
-        reasoning_buf += text
+        reasoning_chunks.append(text)
         write_chunk({"reasoning_content": text})
 
     def emit_text(text):
-        nonlocal content_buf
         if not text:
             return
-        content_buf += text
+        content_chunks.append(text)
         write_chunk({"content": text})
 
     def ensure_tool_started(idx, block):
@@ -2344,7 +2595,7 @@ def stream_anthropic_sse_to_openai_chat(
             return
         block = blocks.setdefault(idx, {"type": "tool_use", "arguments": ""})
         ensure_tool_started(idx, block)
-        block["arguments"] = (block.get("arguments") or "") + chunk
+        block.setdefault("_arg_chunks", []).append(chunk)
         write_chunk(
             {
                 "tool_calls": [
@@ -2403,7 +2654,7 @@ def stream_anthropic_sse_to_openai_chat(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
             line = raw.decode("utf-8", errors="replace").strip()
@@ -2429,6 +2680,8 @@ def stream_anthropic_sse_to_openai_chat(
             except json.JSONDecodeError:
                 continue
             handle_payload(payload)
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = f"[Stream interrupted: {type(e).__name__}]"
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -2443,7 +2696,9 @@ def stream_anthropic_sse_to_openai_chat(
     try:
         for block in blocks.values():
             if block.get("type") == "tool_use":
-                _parse_tool_arguments(block.get("arguments") or "")
+                args = "".join(block.get("_arg_chunks") or []) if "_arg_chunks" in block else (block.get("arguments") or "")
+                block["arguments"] = args
+                _parse_tool_arguments(args)
     except ConversionError as exc:
         _notify_conversion_error(on_conversion_error, exc)
         _write_chat_conversion_error(wfile, exc)
@@ -2467,9 +2722,11 @@ def stream_anthropic_sse_to_openai_chat(
                 "function": {"name": block.get("name") or "unknown", "arguments": block.get("arguments") or ""},
             }
         )
-    message = {"role": "assistant", "content": content_buf}
-    if reasoning_buf:
-        message["reasoning_content"] = reasoning_buf
+    content_full = "".join(content_chunks)
+    reasoning_full = "".join(reasoning_chunks)
+    message = {"role": "assistant", "content": content_full}
+    if reasoning_full:
+        message["reasoning_content"] = reasoning_full
     if tool_calls:
         message["tool_calls"] = tool_calls
     return {
@@ -2507,7 +2764,7 @@ def _responses_finish_to_anthropic_stop(finish_reason: Optional[str], status: Op
     return str(finish_reason)
 
 
-def _already_streamed(buffer: str, text: str) -> bool:
+def _already_streamed(buffer: Any, text: str) -> bool:
     """Check whether *text* was already emitted as streaming deltas.
 
     Used by ``response.output_item.done`` / ``response.output_text.done``
@@ -2517,6 +2774,19 @@ def _already_streamed(buffer: str, text: str) -> bool:
     """
     if not buffer or not text:
         return False
+    if isinstance(buffer, list):
+        needed = len(text)
+        tail_parts: list[str] = []
+        collected = 0
+        for piece in reversed(buffer):
+            tail_parts.append(piece)
+            collected += len(piece)
+            if collected >= needed:
+                break
+        if collected < needed:
+            return False
+        tail_parts.reverse()
+        return "".join(tail_parts).endswith(text)
     return buffer.endswith(text)
 
 
@@ -2816,11 +3086,12 @@ def stream_google_sse_to_openai_chat(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Google generateContent SSE and write Chat Completions SSE chunks."""
+    wfile = _wrap_client_writer(wfile)
     completion_id = f"chatcmpl_{uuid.uuid4().hex[:24]}"
     created = int(time.time())
     acc = _GoogleStreamAccumulator(conversion_context)
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def write_chunk(delta, finish=None):
         chunk = {
@@ -2842,7 +3113,7 @@ def stream_google_sse_to_openai_chat(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
             line = raw.decode("utf-8", errors="replace").strip()
@@ -2864,6 +3135,8 @@ def stream_google_sse_to_openai_chat(
                     write_chunk({"reasoning_content": text})
                 else:
                     write_chunk({"content": text})
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = _google_interrupted(type(e).__name__)
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -2933,6 +3206,7 @@ def stream_google_sse_to_responses(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Google generateContent SSE and write OpenAI Responses SSE events."""
+    wfile = _wrap_client_writer(wfile)
     response_id = f"resp_{uuid.uuid4().hex}"
     message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
     reasoning_item_id = f"rs_{uuid.uuid4().hex[:24]}"
@@ -2942,7 +3216,7 @@ def stream_google_sse_to_responses(
     text_started = False
     reasoning_started = False
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def sse(event, data):
         nonlocal sequence_number
@@ -2952,8 +3226,9 @@ def stream_google_sse_to_responses(
             payload["sequence_number"] = sequence_number
         else:
             payload = data
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
+        )
 
     def response_obj(status="in_progress", output=None, usage_pair=None):
         out = {
@@ -3049,7 +3324,7 @@ def stream_google_sse_to_responses(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
             line = raw.decode("utf-8", errors="replace").strip()
@@ -3072,6 +3347,8 @@ def stream_google_sse_to_responses(
                 else:
                     emit_text(text)
             wfile.flush()
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = _google_interrupted(type(e).__name__)
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)
@@ -3264,17 +3541,19 @@ def stream_google_sse_to_anthropic(
     on_conversion_error: Optional[Callable[[ConversionError], None]] = None,
 ):
     """Read upstream Google generateContent SSE and write Anthropic Messages SSE events."""
+    wfile = _wrap_client_writer(wfile)
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
     acc = _GoogleStreamAccumulator(conversion_context)
     block_idx = 0
     thinking_open = False
     text_open = False
     first_byte_received = False
-    stream_start_time = time.time()
+    stream_start_time = time.monotonic()
 
     def sse(event, data):
-        wfile.write(f"event: {event}\n".encode())
-        wfile.write(f"data: {json.dumps(data, ensure_ascii=False)}\n\n".encode())
+        wfile.write(
+            f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+        )
 
     sse(
         "message_start",
@@ -3335,7 +3614,7 @@ def stream_google_sse_to_anthropic(
 
         for raw in upstream_lines():
             if first_byte_timeout_s and not first_byte_received:
-                elapsed = time.time() - stream_start_time
+                elapsed = time.monotonic() - stream_start_time
                 if elapsed > first_byte_timeout_s:
                     raise socket.timeout(f"First byte timeout: {elapsed:.1f}s > {first_byte_timeout_s}s")
             line = raw.decode("utf-8", errors="replace").strip()
@@ -3394,6 +3673,8 @@ def stream_google_sse_to_anthropic(
                         },
                     )
                 wfile.flush()
+    except ClientDisconnectError:
+        raise
     except Exception as e:
         err_text = _google_interrupted(type(e).__name__)
         print(f"[proxy] {err_text}: {str(e)[:200]}", flush=True)

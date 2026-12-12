@@ -85,7 +85,7 @@ class AdminAuditStore:
             return item
 
         with self._lock:
-            self._recent.append(copy.deepcopy(item))
+            self._recent.append(item)
             try:
                 os.makedirs(os.path.dirname(self.path), exist_ok=True)
                 with open(self.path, "a", encoding="utf-8") as f:
@@ -95,7 +95,7 @@ class AdminAuditStore:
                 self._prune_locked()
             except Exception:
                 pass
-        return item
+        return copy.deepcopy(item)
 
     def list(self, *, limit: int = 50) -> Dict[str, Any]:
         try:
@@ -165,9 +165,10 @@ class AdminAuditStore:
         self._line_count = line_count
 
     def _prune_locked(self) -> None:
+        slack = 0 if self.max_records <= 200 else 100
         if (
             self.max_records <= 0
-            or self._line_count <= self.max_records
+            or self._line_count <= self.max_records + slack
             or not os.path.exists(self.path)
         ):
             return
@@ -203,6 +204,8 @@ class AdminAuditStore:
             return [cls._sanitize(v, field_name) for v in value]
         if isinstance(value, str) and (value.startswith("sk-") or value.lower().startswith("bearer ")):
             return cls._mask_secret(value)
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
         return copy.deepcopy(value)
 
     @staticmethod

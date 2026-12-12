@@ -24,12 +24,18 @@ class ProbeCoordinator:
         # must not punish a scope that has been quiet for hours.
         self.failure_decay_s = max(0.0, float(failure_decay_s))
         self._condition = threading.Condition()
-        self._active: Optional[Hashable] = None
-        self._last_finished = 0.0
+        self._active_by_provider: dict[str, Hashable] = {}
+        self._last_finished_by_provider: dict[str, float] = {}
         self._real_request_generation = 0
         # scope -> (failure count, last failure monotonic ts)
         self._failure_counts: dict[Tuple[Hashable, str], Tuple[int, float]] = {}
         self._failure_types_by_key: dict[Hashable, set[str]] = {}
+
+    @staticmethod
+    def _provider_of(key: Hashable) -> str:
+        if isinstance(key, tuple) and len(key) >= 2:
+            return str(key[1] or "__global__")
+        return "__global__"
 
     def note_real_request(self) -> None:
         with self._condition:
@@ -37,13 +43,15 @@ class ProbeCoordinator:
             self._condition.notify_all()
 
     def run_auto(self, key: Hashable, fn: Callable[[], Any], *, recent_success: bool = False) -> tuple[bool, Any]:
+        prov = self._provider_of(key)
         with self._condition:
-            if recent_success or self._active is not None:
+            if recent_success or prov in self._active_by_provider:
                 return False, None
-            if self._last_finished and time.monotonic() - self._last_finished < self.min_interval_s:
+            last_finished = self._last_finished_by_provider.get(prov, 0.0)
+            if last_finished and time.monotonic() - last_finished < self.min_interval_s:
                 return False, None
             generation = self._real_request_generation
-            self._active = key
+            self._active_by_provider[prov] = key
         try:
             with self._condition:
                 if generation != self._real_request_generation:
@@ -51,23 +59,24 @@ class ProbeCoordinator:
             return True, fn()
         finally:
             with self._condition:
-                if self._active == key:
-                    self._active = None
-                self._last_finished = time.monotonic()
+                if self._active_by_provider.get(prov) == key:
+                    self._active_by_provider.pop(prov, None)
+                self._last_finished_by_provider[prov] = time.monotonic()
                 self._condition.notify_all()
 
     def run_manual(self, key: Hashable, fn: Callable[[], Any]) -> Any:
+        prov = self._provider_of(key)
         with self._condition:
-            while self._active is not None:
+            while prov in self._active_by_provider:
                 self._condition.wait(timeout=0.25)
-            self._active = key
+            self._active_by_provider[prov] = key
         try:
             return fn()
         finally:
             with self._condition:
-                if self._active == key:
-                    self._active = None
-                self._last_finished = time.monotonic()
+                if self._active_by_provider.get(prov) == key:
+                    self._active_by_provider.pop(prov, None)
+                self._last_finished_by_provider[prov] = time.monotonic()
                 self._condition.notify_all()
 
     def record_success(self, key: Hashable) -> None:
@@ -103,8 +112,18 @@ class ProbeCoordinator:
 
     def snapshot(self) -> dict:
         with self._condition:
+            active_keys = list(self._active_by_provider.values())
+            last_finished = (
+                max(self._last_finished_by_provider.values())
+                if self._last_finished_by_provider
+                else 0.0
+            )
             return {
-                "running": self._active is not None,
-                "active": str(self._active or ""),
+                "running": bool(active_keys),
+                "active": str(active_keys[0]) if active_keys else "",
+                "active_key": active_keys[0] if active_keys else None,
+                "active_count": len(active_keys),
+                "last_finished_at": last_finished,
+                "min_interval_s": self.min_interval_s,
                 "failure_scopes": len(self._failure_counts),
             }

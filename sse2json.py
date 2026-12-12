@@ -9,7 +9,7 @@ if __name__ == "__main__":
              true SSE streaming (chunk-by-chunk),
              tool call support with memory,
              count_tokens handler for Claude Code compatibility"""
-import copy, json, os, uuid, datetime, socket, concurrent.futures, time, re, threading, hmac, queue, errno, random
+import copy, gzip, json, os, uuid, datetime, socket, select, concurrent.futures, time, re, threading, hmac, queue, errno, random
 import dataclasses
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -49,12 +49,13 @@ from parameter_compatibility import (
     request_compatibility_profile,
     upstream_format_eligibility,
 )
-from proxy_utils import key_fingerprint, key_proxy, key_value, mask_proxy_url, resolve_client_ip
+from proxy_utils import key_fingerprint, key_proxy, key_value, mask_proxy_url, resolve_client_ip, resolve_upstream_proxy
 from client_key_store import ClientKeyStore, allowed_providers_for_model, filter_models_payload
 from request_routes import classify_get, classify_post
 from router import UpstreamRouter, parse_retry_after_seconds
 from routing_trace import RoutingTrace
 from stream_adapters import (
+    ClientDisconnectError,
     prefetch_first_stream_line,
     prefetch_initial_stream_lines,
     relay_sse_stream,
@@ -152,7 +153,66 @@ _KEY_PROBE_INFLIGHT = {}
 _ROUTER_STATE_FILE = os.path.join(os.path.dirname(__file__), "tmp", "router_state.json")
 _ROUTER_STATE_INTERVAL_S = 60  # Save router state every 60 seconds.
 _ROUTER_STATE_SAVE_LOCK = threading.Lock()
+_ROUTER_STATE_SAVE_TIMER = None
+_ROUTER_STATE_SAVE_TIMER_LOCK = threading.Lock()
+_PATROL_LAST_PROBE_OUTCOME = threading.local()
+_PATROL_SCHEDULE_LOCK = threading.Lock()
+_DASHBOARD_ASSET_CACHE: Dict[str, tuple] = {}
+_DASHBOARD_ASSET_CACHE_LOCK = threading.Lock()
 _MODEL_CAPABILITY_EPOCH_MS = int(time.time() * 1000)
+
+
+def _set_probe_socket_timeout(stream_conn: Any, timeout_s: float) -> None:
+    try:
+        fp = getattr(stream_conn, "fp", None)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(max(0.05, float(timeout_s)))
+    except Exception:
+        pass
+
+
+def _router_report_success(router_obj: Any, attempt: Any, *, latency_ms: Optional[float] = None) -> None:
+    if latency_ms is not None and isinstance(router_obj, UpstreamRouter):
+        router_obj.report_success(attempt, latency_ms=latency_ms)
+        return
+    if latency_ms is None:
+        router_obj.report_success(attempt)
+        return
+    try:
+        router_obj.report_success(attempt, latency_ms=latency_ms)
+    except TypeError as exc:
+        if "latency_ms" in str(exc):
+            router_obj.report_success(attempt)
+        else:
+            raise
+
+
+def _is_client_disconnected(conn: Any) -> bool:
+    if conn is None:
+        return False
+    try:
+        fileno = conn.fileno()
+    except Exception:
+        return False
+    if not isinstance(fileno, int) or fileno < 0:
+        return False
+    try:
+        readable, _w, _e = select.select([conn], [], [], 0.0)
+    except Exception:
+        return False
+    if not readable:
+        return False
+    try:
+        peeked = conn.recv(1, getattr(socket, "MSG_PEEK", 2))
+        return peeked == b""
+    except (BlockingIOError, TimeoutError, ValueError):
+        return False
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+        return True
+    except Exception:
+        return False
 
 
 def _safe_model_capabilities_for_state(config: Optional[dict] = None) -> dict:
@@ -324,6 +384,14 @@ def _save_router_state() -> None:
     so that a concurrent _apply_runtime_config() hot-swap cannot produce a
     torn state file (old config capabilities + new router state or vice
     versa)."""
+    with _ROUTER_STATE_SAVE_TIMER_LOCK:
+        global _ROUTER_STATE_SAVE_TIMER
+        if _ROUTER_STATE_SAVE_TIMER is not None:
+            try:
+                _ROUTER_STATE_SAVE_TIMER.cancel()
+            except Exception:
+                pass
+            _ROUTER_STATE_SAVE_TIMER = None
     try:
         rt = _request_runtime()
         with _ROUTER_STATE_SAVE_LOCK:
@@ -356,6 +424,18 @@ def _save_router_state() -> None:
                         pass
     except Exception as e:
         print(f"[proxy] router state save failed: {e}", flush=True)
+
+
+def _schedule_save_router_state(delay_s: float = 2.0) -> None:
+    """Coalesce bursts of discovery completions into one router_state write."""
+    global _ROUTER_STATE_SAVE_TIMER
+    with _ROUTER_STATE_SAVE_TIMER_LOCK:
+        if _ROUTER_STATE_SAVE_TIMER is not None:
+            return
+        timer = threading.Timer(max(0.1, float(delay_s)), _save_router_state)
+        timer.daemon = True
+        _ROUTER_STATE_SAVE_TIMER = timer
+        timer.start()
 
 
 def _load_router_state() -> None:
@@ -528,6 +608,7 @@ _patrol_probe_schedule = {
     # traffic resume from here instead of restarting from the top, so
     # providers late in the priority order still get swept.
     "cursor": None,
+    "swept_keys": None,
 }
 
 # NH8: serializes the check-and-set of _patrol_probe_schedule["running"] in
@@ -556,6 +637,7 @@ def _health_monitor_cfg(config=None) -> dict:
         "patrol_delay_s": _PATROL_DELAY_S[0],
         "patrol_delay_jitter_s": _PATROL_DELAY_S[1] - _PATROL_DELAY_S[0],
         "patrol_first_byte_timeout_s": _PATROL_FIRST_BYTE_TIMEOUT_S,
+        "patrol_concurrency": 6,
         "probe_recent_success_s": 600,
         "probe_max_tokens": _PROBE_MAX_TOKENS,
     }
@@ -693,6 +775,7 @@ def _idle_probe_one_provider_impl(rt, provider: str, *, idle_tier: str = "", nex
     strategy where we pick a model from any provider and test it on the
     highest priority provider that supports it.
     """
+    _PATROL_LAST_PROBE_OUTCOME.error_type = None
     router = rt.router
     config = rt.config
     upstream_client = rt.upstream_client
@@ -909,7 +992,12 @@ def _idle_probe_one_provider_impl(rt, provider: str, *, idle_tier: str = "", nex
             # A valid data line means the provider accepted the request and
             # started streaming — the key is healthy.
             found_data = False
+            read_deadline = time.monotonic() + max(0.5, float(probe_budget or fb_timeout or 5.0))
             for _line in range(64):  # Bounded read; skip comments/keepalives
+                rem_read = read_deadline - time.monotonic()
+                if rem_read <= 0:
+                    break
+                _set_probe_socket_timeout(stream_conn, rem_read)
                 line = b""
                 try:
                     line = stream_conn.readline()
@@ -930,7 +1018,7 @@ def _idle_probe_one_provider_impl(rt, provider: str, *, idle_tier: str = "", nex
                 # Key is healthy — use report_success to clear ALL key-level
                 # state (cooldown, disabled, fails, transient_fails) AND
                 # provider-level cooldown.
-                router.report_success(probe_attempt)
+                _router_report_success(router, probe_attempt, latency_ms=latency_ms)
                 PROBE_COORDINATOR.record_success(health_scope)
                 _record_probe(
                     **probe_base,
@@ -1097,7 +1185,9 @@ def _idle_probe_one_provider(rt, provider: str, *, idle_tier: str = "", next_pro
     return bool(result)
 
 
-def _build_probe_plan(observability, config, router) -> list[tuple[str, str, str]]:
+def _build_probe_plan(
+    observability, config, router, *, limit: Optional[int] = None
+) -> list[tuple[str, str, str]]:
     """Build a prioritized probe plan: list of (provider, model, source) tuples.
 
     The plan combines the global model selection with priority-ordered probing:
@@ -1151,10 +1241,15 @@ def _build_probe_plan(observability, config, router) -> list[tuple[str, str, str
     plan: list[tuple[str, str, str]] = []
 
     # --- Phase 1: providers that support the recent model, in priority order ---
+    max_items = None if limit is None else max(0, int(limit))
+    if max_items == 0:
+        return []
     if recent_model:
         for provider_name, _priority in provider_priorities:
             if _provider_supports_model(provider_name, recent_model, cfg):
                 plan.append((provider_name, str(recent_model), "recent_success_global"))
+                if max_items is not None and len(plan) >= max_items:
+                    return plan
 
     # --- Phase 2: remaining providers with their own default model ---
     # If Phase 1 produced entries, Phase 2 only covers providers not yet in
@@ -1170,6 +1265,8 @@ def _build_probe_plan(observability, config, router) -> list[tuple[str, str, str
         if fallback_model:
             source_label = f"fallback_{model_source}" if recent_model else f"no_recent_{model_source}"
             plan.append((provider_name, fallback_model, source_label))
+            if max_items is not None and len(plan) >= max_items:
+                return plan
 
     return plan
 
@@ -1375,6 +1472,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
 
     Returns True if the key is healthy, False otherwise.
     """
+    _PATROL_LAST_PROBE_OUTCOME.error_type = None
     router = rt.router
     config = rt.config
     upstream_client = rt.upstream_client
@@ -1516,7 +1614,12 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
         # A valid data line means the provider accepted the request and
         # started streaming — the key is healthy.
         found_data = False
+        read_deadline = time.monotonic() + max(0.5, float(probe_budget or fb_timeout or 5.0))
         for _line in range(64):  # Bounded read; skip comments/keepalives
+            rem_read = read_deadline - time.monotonic()
+            if rem_read <= 0:
+                break
+            _set_probe_socket_timeout(stream_conn, rem_read)
             line = b""
             try:
                 line = stream_conn.readline()
@@ -1545,7 +1648,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
             # only be recovered via report_success — the admin
             # clear_provider_cooldown endpoint would also work, but probes
             # must self-heal without operator action.
-            router.report_success(probe_attempt)
+            _router_report_success(router, probe_attempt, latency_ms=latency_ms)
             PROBE_COORDINATOR.record_success(health_scope)
             _record_probe(
                 **probe_base,
@@ -1568,6 +1671,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
                     probe_attempt,
                     error_type="probe_first_event_timeout",
                 )
+            _PATROL_LAST_PROBE_OUTCOME.error_type = "first_event_timeout"
             _record_probe(
                 **probe_base,
                 outcome="failed",
@@ -1583,6 +1687,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
     except HTTPError as e:
         status = int(getattr(e, "code", 0) or 0)
         error_type = _probe_error_type(status)
+        _PATROL_LAST_PROBE_OUTCOME.error_type = error_type
         # Same logic as idle probe: model-level errors (404) don't try
         # other keys, but for patrol we're checking individual keys, so
         # we just record and report.
@@ -1620,6 +1725,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
         print(f"[proxy] {_hprov(provider)} patrol {_harrow('->')} FAIL HTTP {status} ({error_type}) {_hmodel(canonical_model)} key#{key_index}", flush=True)
         return False
     except (URLError, socket.timeout) as e:
+        _PATROL_LAST_PROBE_OUTCOME.error_type = "network_error"
         apply_failure = PROBE_COORDINATOR.should_apply_failure(health_scope, "network_error")
         if apply_failure:
             router.report_failure(
@@ -1639,6 +1745,7 @@ def _patrol_probe_one_key_impl(rt, provider: str, key_index: int, *, canonical_m
         print(f"[proxy] {_hprov(provider)} patrol {_harrow('->')} FAIL {type(e).__name__} {_hmodel(canonical_model)} key#{key_index}", flush=True)
         return False
     except Exception as e:
+        _PATROL_LAST_PROBE_OUTCOME.error_type = "unknown"
         apply_failure = PROBE_COORDINATOR.should_apply_failure(health_scope, "unknown")
         if apply_failure:
             router.report_failure(
@@ -1821,8 +1928,11 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
     provider), the patrol checks every key of every provider to build a
     complete picture of the system's health.
 
-    Probes are sent sequentially with a 3-5s random delay between each
-    probe (even across different providers) to avoid burst traffic.
+    Different providers are probed concurrently (up to `patrol_concurrency`,
+    default 6), while keys within the same provider are paced by the
+    configured inter-probe delay. Network/auth/5xx failures exit the candidate
+    model list early, and unreachable (base_url, proxy_url) endpoints are
+    short-circuited within the round.
 
     If manual=True, the round is marked as manually triggered in the
     schedule state so the dashboard can distinguish it.
@@ -1833,6 +1943,7 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
     _patrol_probe_schedule["manual_trigger"] = manual
     try:
         rt = _request_runtime()
+        _PATROL_LAST_PROBE_OUTCOME.error_type = None
         router = rt.router
         config = rt.config
         observability = rt.observability
@@ -1842,11 +1953,6 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
             in_flight = int(observability._counters.get("requests_in_flight") or 0)
         if in_flight > 0:
             _patrol_probe_schedule["running"] = False
-            # "postponed" (not "skipped"): the checker loop treats this like
-            # an interrupted round and retries in minutes. Previously this
-            # path rolled a fresh 6-12h interval, so on a proxy with
-            # near-constant traffic the patrol could go days without ever
-            # starting a round.
             _patrol_probe_schedule["last_result"] = "postponed"
             _patrol_probe_schedule["last_summary"] = "postponed: request in flight"
             _patrol_probe_schedule["last_run_duration_s"] = 0.0
@@ -1855,9 +1961,15 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
             return
 
         providers_cfg = config.get("providers") or {}
+        hm = _health_monitor_cfg(config)
+        try:
+            patrol_concurrency = max(1, min(16, int(hm.get("patrol_concurrency", 6) or 6)))
+        except (TypeError, ValueError):
+            patrol_concurrency = 6
+        base_delay = float(hm.get("patrol_delay_s", _PATROL_DELAY_S[0]))
+        jitter = float(hm.get("patrol_delay_jitter_s", _PATROL_DELAY_S[1] - _PATROL_DELAY_S[0]))
 
-        # Build priority-ordered provider list (reuse the same logic as
-        # _build_probe_plan to ensure consistency).
+        # Build priority-ordered provider list.
         provider_priorities = []
         for name, pcfg in providers_cfg.items():
             if not (pcfg or {}).get("enabled", True):
@@ -1869,30 +1981,45 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
         provider_priorities.sort(key=lambda x: -x[1])
 
         if not provider_priorities:
+            _patrol_probe_schedule["running"] = False
+            _patrol_probe_schedule["last_run_duration_s"] = round(time.time() - _round_start, 1)
+            _patrol_probe_schedule["last_summary"] = "0/0 keys healthy"
+            _patrol_probe_schedule["cursor"] = None
+            _patrol_probe_schedule["swept_keys"] = None
+            _patrol_probe_schedule["last_result"] = "skipped"
             return
 
         # Resume cursor: on automatic rounds, continue an interrupted sweep
         # where it left off. A cursor whose provider has vanished from the
         # config is discarded so a stale pointer can never wedge the sweep.
-        cursor = _patrol_probe_schedule.get("cursor") or {}
+        raw_cursor = _patrol_probe_schedule.get("cursor")
+        cursor = raw_cursor if isinstance(raw_cursor, dict) and raw_cursor else {}
         cursor_provider = str(cursor.get("provider") or "")
         try:
             cursor_key = int(cursor.get("key_index") or 0)
         except (TypeError, ValueError):
             cursor_key = 0
+        if not cursor:
+            _patrol_probe_schedule["swept_keys"] = None
         if cursor_provider and not any(name == cursor_provider for name, _p in provider_priorities):
             cursor_provider = ""
             cursor_key = 0
         reached_cursor = not cursor_provider
 
-        total_probes = 0
-        total_ok = 0
+        swept_set: set[tuple[str, int]] = set()
+        if cursor_provider and isinstance(_patrol_probe_schedule.get("swept_keys"), list):
+            for item in _patrol_probe_schedule.get("swept_keys") or []:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    try:
+                        swept_set.add((str(item[0]), int(item[1])))
+                    except (TypeError, ValueError):
+                        pass
 
+        provider_tasks = []
         for provider_name, _priority in provider_priorities:
             if not reached_cursor:
                 if provider_name != cursor_provider:
                     continue
-                # This is the cursor provider: the sweep picks up here.
                 reached_cursor = True
             start_key = cursor_key if provider_name == cursor_provider else 0
             pcfg = providers_cfg.get(provider_name) or {}
@@ -1908,41 +2035,52 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
                     "action": "none",
                 })
                 continue
+            provider_tasks.append((provider_name, pcfg, keys, start_key))
 
-            # Discover the model catalog once per provider (with the
-            # fetch-on-the-fly fallback), but pick candidates per key inside
-            # the loop below so each key prefers the model it last
-            # succeeded with.
-            provider_has_models = bool(_collect_patrol_models(
+        state_lock = threading.Lock()
+        fetch_lock = threading.Lock()
+        stats = {"probes": 0, "ok": 0}
+        dead_endpoints: set[tuple[str, str]] = set()
+        interrupted_event = threading.Event()
+        prepared_providers: dict[str, bool] = {}
+
+        def _has_in_flight() -> bool:
+            if interrupted_event.is_set():
+                return True
+            with observability._lock:
+                if int(observability._counters.get("requests_in_flight") or 0) > 0:
+                    interrupted_event.set()
+                    return True
+            return False
+
+        def _prepare_provider_models(provider_name: str) -> bool:
+            with state_lock:
+                if provider_name in prepared_providers:
+                    return prepared_providers[provider_name]
+            has_models = bool(_collect_patrol_models(
                 provider_name, observability=observability, config=config
             ))
-            if not provider_has_models:
-                # No models known for this provider — try to discover them
-                # on the fly so the patrol can still probe the keys.
+            if not has_models:
                 print(f"[proxy] {_hprov(provider_name)} patrol: no probe model, fetching models...", flush=True)
                 try:
-                    model_registry.fetch_upstream_models(
-                        config, router, rt.upstream_client,
-                        format_provider=_hprov, only_provider=provider_name,
-                    )
-                    # fetch_upstream_models writes directly into config, so
-                    # _collect_patrol_models should now see the results.
-                    provider_has_models = bool(_collect_patrol_models(
+                    with fetch_lock:
+                        model_registry.fetch_upstream_models(
+                            config, router, rt.upstream_client,
+                            format_provider=_hprov, only_provider=provider_name,
+                        )
+                    has_models = bool(_collect_patrol_models(
                         provider_name, observability=observability, config=config
                     ))
-                    if provider_has_models:
+                    if has_models:
                         print(f"[proxy] {_hprov(provider_name)} patrol: fetched models, proceeding", flush=True)
                     else:
-                        # fetch succeeded but produced no usable models
-                        # (e.g. /v1/models returned empty or all disabled).
-                        # Check the capability entry for diagnostics.
                         caps_entry = ((config.get("models") or {}).get("provider_model_capabilities") or {}).get(provider_name) or {}
                         cap_status = caps_entry.get("status", "missing") if isinstance(caps_entry, dict) else "missing"
                         cap_error = caps_entry.get("error", "") if isinstance(caps_entry, dict) else ""
                         print(f"[proxy] {_hprov(provider_name)} patrol: fetch done but no models (status={cap_status}, error={cap_error})", flush=True)
                 except Exception as e:
                     print(f"[proxy] {_hprov(provider_name)} patrol: model fetch failed: {type(e).__name__}: {e}", flush=True)
-            if not provider_has_models:
+            if not has_models:
                 observability.record_health_probe({
                     "provider": provider_name,
                     "idle_tier": "patrol",
@@ -1950,98 +2088,198 @@ def _patrol_health_check_round(*, manual: bool = False) -> None:
                     "reason": "no probe model (fetch failed or empty)",
                     "action": "none",
                 })
-                continue
+            with state_lock:
+                prepared_providers[provider_name] = has_models
+            return has_models
 
-            for key_index in range(start_key, len(keys)):
-                # Check if a real request arrived during our patrol — bail out.
-                with observability._lock:
-                    in_flight = int(observability._counters.get("requests_in_flight") or 0)
-                if in_flight > 0:
-                    print(f"[proxy] patrol round interrupted: request in flight", flush=True)
-                    # Reset the running flag so a future manual trigger is not
-                    # blocked forever. The normal completion path (below) and
-                    # the except handler also reset it, but this early `return`
-                    # bypassed both, leaving running=True permanently.
-                    _patrol_probe_schedule["running"] = False
-                    _patrol_probe_schedule["last_result"] = "interrupted"
-                    _patrol_probe_schedule["last_summary"] = "interrupted: request in flight"
-                    _patrol_probe_schedule["last_run_duration_s"] = round(time.time() - _round_start, 1)
-                    # Resume from this (provider, key) on the next round — the
-                    # cursor was updated after every completed probe, so keys
-                    # already swept are not re-probed.
-                    _patrol_probe_schedule["cursor"] = {
-                        "provider": provider_name,
-                        "key_index": key_index,
-                    }
-                    # Reschedule soon — the checker loop honours this instead
-                    # of rolling a fresh 6-12h interval (see
-                    # _start_patrol_health_checker).
-                    _patrol_probe_schedule["interval_s"] = _PATROL_RESCHEDULE_AFTER_INTERRUPT_S
-                    _patrol_probe_schedule["next_run_at"] = time.time() + _PATROL_RESCHEDULE_AFTER_INTERRUPT_S
-                    return
-
-                # Random delay between probes, even across providers.
-                if total_probes > 0:
-                    hm = _health_monitor_cfg(config)
-                    base_delay = float(hm.get("patrol_delay_s", _PATROL_DELAY_S[0]))
-                    jitter = float(hm.get("patrol_delay_jitter_s", _PATROL_DELAY_S[1] - _PATROL_DELAY_S[0]))
-                    delay = base_delay + random.uniform(0, max(0, jitter))
+        def _probe_key(provider_name: str, pcfg: dict, keys: list, key_index: int, *, wait_before_probe: bool) -> str:
+            if _has_in_flight():
+                return "interrupted"
+            if wait_before_probe:
+                delay = base_delay + random.uniform(0, max(0, jitter))
+                if delay > 0:
                     time.sleep(delay)
+                    if _has_in_flight():
+                        return "interrupted"
 
-                # Per-key candidate list: prefer the model this key last
-                # succeeded with (keys can differ via per-key model maps /
-                # permissions), then provider-level candidates.
-                candidate_models = _collect_patrol_models(
-                    provider_name, observability=observability, config=config, key_index=key_index
-                )
-                if not candidate_models:
-                    # Record the skip so the dashboard shows why this key got
-                    # no probe instead of silently leaving it uncovered.
-                    observability.record_health_probe({
-                        "provider": provider_name,
-                        "key_index": key_index,
-                        "idle_tier": "patrol",
-                        "outcome": "skipped",
-                        "reason": "no probe model",
-                        "action": "none",
-                    })
-                    _patrol_probe_schedule["cursor"] = {
-                        "provider": provider_name,
-                        "key_index": key_index + 1,
-                    }
-                    continue
-                total_probes += 1
-                # Try each candidate model until one succeeds.
-                key_healthy = False
-                for canonical_model, model_source in candidate_models:
-                    healthy = _patrol_probe_one_key(
-                        rt, provider_name, key_index,
-                        canonical_model=canonical_model,
-                        model_source=model_source,
-                    )
-                    if healthy:
-                        key_healthy = True
-                        break
-                    # If the failure was a client_error (e.g. 404 model not
-                    # found), try the next model.  Other failures (network,
-                    # auth, 5xx) are key-level, so trying another model
-                    # won't help — but we still try for robustness since
-                    # the provider might route different models differently.
-                if key_healthy:
-                    total_ok += 1
-                _patrol_probe_schedule["cursor"] = {
+            candidate_models = _collect_patrol_models(
+                provider_name, observability=observability, config=config, key_index=key_index
+            )
+            if not candidate_models:
+                observability.record_health_probe({
                     "provider": provider_name,
-                    "key_index": key_index + 1,
-                }
+                    "key_index": key_index,
+                    "idle_tier": "patrol",
+                    "outcome": "skipped",
+                    "reason": "no probe model",
+                    "action": "none",
+                })
+                with state_lock:
+                    swept_set.add((provider_name, key_index))
+                return "skipped"
 
+            base_url = str(pcfg.get("base_url") or "")
+            try:
+                eff_proxy = str(key_proxy(keys[key_index]) or resolve_upstream_proxy(config, provider_name) or "")
+            except Exception:
+                eff_proxy = ""
+            endpoint = (base_url, eff_proxy) if base_url else None
+
+            with state_lock:
+                if endpoint is not None and endpoint in dead_endpoints:
+                    stats["probes"] += 1
+                    swept_set.add((provider_name, key_index))
+                    is_dead = True
+                else:
+                    is_dead = False
+            if is_dead:
+                observability.record_health_probe({
+                    "provider": provider_name,
+                    "key_index": key_index,
+                    "idle_tier": "patrol",
+                    "outcome": "failed",
+                    "error_type": "network_error",
+                    "reason": "endpoint unreachable earlier in round",
+                    "action": "short_circuited",
+                })
+                return "failed"
+
+            with state_lock:
+                stats["probes"] += 1
+            key_healthy = False
+            for canonical_model, model_source in candidate_models:
+                _PATROL_LAST_PROBE_OUTCOME.error_type = None
+                healthy = _patrol_probe_one_key(
+                    rt, provider_name, key_index,
+                    canonical_model=canonical_model,
+                    model_source=model_source,
+                )
+                if healthy:
+                    key_healthy = True
+                    break
+                err_type = getattr(_PATROL_LAST_PROBE_OUTCOME, "error_type", None)
+                if err_type == "network_error" and endpoint is not None:
+                    with state_lock:
+                        dead_endpoints.add(endpoint)
+                # Only client_error (e.g. 404 bad model) benefits from trying
+                # another candidate model; network/auth/5xx/timeout apply to the key.
+                if err_type and err_type != "client_error":
+                    break
+            with state_lock:
+                if key_healthy:
+                    stats["ok"] += 1
+                swept_set.add((provider_name, key_index))
+            return "ok" if key_healthy else "failed"
+
+        def _next_unswept_cursor():
+            for p_name, _pcfg, ks, s_key in provider_tasks:
+                for k_idx in range(s_key, len(ks)):
+                    if (p_name, k_idx) not in swept_set:
+                        return {"provider": p_name, "key_index": k_idx}
+            return None
+
+        def _finish_interrupted():
+            print(f"[proxy] patrol round interrupted: request in flight", flush=True)
+            _patrol_probe_schedule["running"] = False
+            _patrol_probe_schedule["last_result"] = "interrupted"
+            _patrol_probe_schedule["last_summary"] = "interrupted: request in flight"
+            _patrol_probe_schedule["last_run_duration_s"] = round(time.time() - _round_start, 1)
+            next_cur = _next_unswept_cursor()
+            if next_cur is not None:
+                _patrol_probe_schedule["cursor"] = next_cur
+            _patrol_probe_schedule["swept_keys"] = [[p, k] for p, k in swept_set]
+            _patrol_probe_schedule["interval_s"] = _PATROL_RESCHEDULE_AFTER_INTERRUPT_S
+            _patrol_probe_schedule["next_run_at"] = time.time() + _PATROL_RESCHEDULE_AFTER_INTERRUPT_S
+
+        # Probe the first eligible unswept key synchronously so callers that
+        # inspect/interrupt immediately after the 1st probe observe exact cursor order.
+        first_sync_provider = None
+        first_sync_done = False
+        for provider_name, pcfg, keys, start_key in provider_tasks:
+            if _has_in_flight():
+                _finish_interrupted()
+                return
+            if not _prepare_provider_models(provider_name):
+                with state_lock:
+                    for k_idx in range(start_key, len(keys)):
+                        swept_set.add((provider_name, k_idx))
+                continue
+            for key_index in range(start_key, len(keys)):
+                if (provider_name, key_index) in swept_set:
+                    continue
+                res = _probe_key(provider_name, pcfg, keys, key_index, wait_before_probe=False)
+                if res == "interrupted":
+                    _finish_interrupted()
+                    return
+                if res in ("ok", "failed"):
+                    first_sync_provider = provider_name
+                    first_sync_done = True
+                    break
+            if first_sync_done:
+                break
+
+        if _has_in_flight():
+            _finish_interrupted()
+            return
+
+        def _run_provider_task(task: tuple[str, dict, list, int]) -> None:
+            provider_name, pcfg, keys, start_key = task
+            if _has_in_flight():
+                return
+            if not _prepare_provider_models(provider_name):
+                with state_lock:
+                    for k_idx in range(start_key, len(keys)):
+                        swept_set.add((provider_name, k_idx))
+                return
+            probed_in_provider = 1 if provider_name == first_sync_provider else 0
+            for key_index in range(start_key, len(keys)):
+                if (provider_name, key_index) in swept_set:
+                    continue
+                res = _probe_key(
+                    provider_name,
+                    pcfg,
+                    keys,
+                    key_index,
+                    wait_before_probe=(probed_in_provider > 0),
+                )
+                if res == "interrupted":
+                    return
+                if res in ("ok", "failed"):
+                    probed_in_provider += 1
+
+        remaining_tasks = []
+        for provider_name, pcfg, keys, start_key in provider_tasks:
+            with state_lock:
+                has_unswept = any((provider_name, k_idx) not in swept_set for k_idx in range(start_key, len(keys)))
+            if has_unswept:
+                remaining_tasks.append((provider_name, pcfg, keys, start_key))
+
+        if patrol_concurrency > 1 and len(remaining_tasks) > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(patrol_concurrency, len(remaining_tasks))
+            ) as executor:
+                futures = [executor.submit(_run_provider_task, task) for task in remaining_tasks]
+                for fut in futures:
+                    fut.result()
+        else:
+            for task in remaining_tasks:
+                _run_provider_task(task)
+                if interrupted_event.is_set():
+                    break
+
+        if interrupted_event.is_set():
+            _finish_interrupted()
+            return
+
+        total_probes = stats["probes"]
+        total_ok = stats["ok"]
         print(f"[proxy] patrol round complete: {total_ok}/{total_probes} keys healthy", flush=True)
         _duration = time.time() - _round_start
         _patrol_probe_schedule["running"] = False
         _patrol_probe_schedule["last_run_duration_s"] = round(_duration, 1)
         _patrol_probe_schedule["last_summary"] = f"{total_ok}/{total_probes} keys healthy"
-        # Full sweep (up to the configured key list) finished — clear the
-        # resume cursor so the next round starts from the top.
         _patrol_probe_schedule["cursor"] = None
+        _patrol_probe_schedule["swept_keys"] = None
         if total_probes == 0:
             _patrol_probe_schedule["last_result"] = "skipped"
         elif total_ok == total_probes:
@@ -2407,7 +2645,30 @@ def _apply_runtime_config(new_config: dict, *, persist_state: bool = True) -> No
     if old_router is not None:
         new_router.migrate_state_from(old_router)
     model_registry.rebuild_models_union_snapshot(new_config, new_router)
-    new_upstream_client = OpenAIUpstreamClient(new_config)
+    new_routing = new_config.get("routing") or {}
+    old_routing = (CONFIG.get("routing") or {}) if CONFIG else {}
+    new_transport = (
+        bool(new_routing.get("verify_ssl", True)),
+        new_routing.get("connect_timeout_s", 15),
+        new_routing.get("pool_maxsize"),
+        (new_config.get("server") or {}).get("max_workers", 20),
+    )
+    old_transport = (
+        bool(old_routing.get("verify_ssl", True)),
+        old_routing.get("connect_timeout_s", 15),
+        old_routing.get("pool_maxsize"),
+        (CONFIG.get("server") or {}).get("max_workers", 20) if CONFIG else None,
+    )
+    if (
+        old_upstream_client is not None
+        and isinstance(OpenAIUpstreamClient, type)
+        and type(old_upstream_client) is OpenAIUpstreamClient
+        and new_transport == old_transport
+    ):
+        old_upstream_client.config = new_config
+        new_upstream_client = old_upstream_client
+    else:
+        new_upstream_client = OpenAIUpstreamClient(new_config)
     new_observability = ProxyObservability(new_config, restore_history=old_obs is None)
     if old_obs is not None:
         new_observability.migrate_counters_from(old_obs)
@@ -2893,7 +3154,13 @@ def probe_provider_key(provider: str, key_index: int, model: str = "") -> dict:
 
 def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> dict:
     """Send a minimal request with one provider key to verify availability."""
-    pcfg = (CONFIG.get("providers") or {}).get(provider)
+    rt = _request_runtime()
+    cfg = rt.config
+    router = rt.router
+    upstream_client = rt.upstream_client
+    observability = rt.observability
+
+    pcfg = (cfg.get("providers") or {}).get(provider)
     if not isinstance(pcfg, dict):
         return {"ok": False, "error_type": "unknown", "error": f"unknown provider: {provider}"}
     keys = pcfg.get("keys") or []
@@ -2903,7 +3170,7 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
     canonical_model = str(model or "").strip() or _pick_probe_model(provider)
     if not canonical_model:
         try:
-            model_registry.models_from_capabilities(CONFIG, ROUTER)
+            model_registry.models_from_capabilities(cfg, router)
         except Exception:
             pass
         canonical_model = _pick_probe_model(provider)
@@ -2913,14 +3180,14 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
     # Reject models that are explicitly disabled for this provider —
     # sending a probe with a disabled model wastes an upstream request
     # and always fails with 404.
-    caps = ((CONFIG.get("models") or {}).get("provider_model_capabilities") or {}).get(provider) or {}
+    caps = ((cfg.get("models") or {}).get("provider_model_capabilities") or {}).get(provider) or {}
     canonical_map = caps.get("canonical_map") if isinstance(caps, dict) else {}
     if model_registry.provider_model_request_disabled(
-        CONFIG, provider, canonical_model, canonical_map
+        cfg, provider, canonical_model, canonical_map
     ):
         return {"ok": False, "error_type": "model_disabled", "error": f"model '{canonical_model}' is disabled for provider '{provider}'"}
 
-    fmt = ROUTER._first_supported_format(
+    fmt = router._first_supported_format(
         provider, ["chat_completions", "responses", "anthropic_messages", GOOGLE]
     )
     if not fmt:
@@ -2931,9 +3198,9 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
     # keys of one provider can carry different catalogs/model maps, and the
     # provider-level resolution prefers the first key's raw.
     key_provider_model = model_registry.resolve_key_provider_model(
-        CONFIG, provider, key_index, canonical_model
+        cfg, provider, key_index, canonical_model
     )
-    url, headers, provider_model, proxy_url = ROUTER._build_attempt_details(
+    url, headers, provider_model, proxy_url = router._build_attempt_details(
         provider,
         canonical_model,
         raw_key,
@@ -2943,7 +3210,7 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
     )
 
     request_id = f"probe-{provider}-k{key_index}-{uuid.uuid4().hex[:8]}"
-    OBSERVABILITY.record_request_start(
+    observability.record_request_start(
         request_id,
         client_format="admin_probe",
         endpoint="key_test",
@@ -2973,12 +3240,12 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
     actual_user_agent = str(headers.get("User-Agent") or headers.get("user-agent") or "")
 
     try:
-        _resp, latency_ms = UPSTREAM_CLIENT.request_json_with_timing(
+        _resp, latency_ms = upstream_client.request_json_with_timing(
             url, headers, payload, proxy_url=proxy_url, remaining_timeout_s=15
         )
-        OBSERVABILITY.record_first_byte(request_id, latency_ms)
-        OBSERVABILITY.record_attempt(request_id, probe_attempt, outcome="success", first_byte_ms=latency_ms)
-        OBSERVABILITY.record_request_end(request_id, status_code=200)
+        observability.record_first_byte(request_id, latency_ms)
+        observability.record_attempt(request_id, probe_attempt, outcome="success", first_byte_ms=latency_ms)
+        observability.record_request_end(request_id, status_code=200)
         return {"ok": True, "model": canonical_model, "requested_model": canonical_model, "upstream_model": provider_model, "format": fmt, "latency_ms": latency_ms, "user_agent": actual_user_agent}
     except HTTPError as e:
         status = int(getattr(e, "code", 0) or 0)
@@ -2988,14 +3255,14 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
         except Exception:
             pass
         error_type = _probe_error_type(status)
-        OBSERVABILITY.record_attempt(
+        observability.record_attempt(
             request_id, probe_attempt,
             outcome="failed",
             error_type=error_type,
             http_status=status,
             upstream_error_summary=err_body,
         )
-        OBSERVABILITY.record_request_end(request_id, status_code=status, error=err_body)
+        observability.record_request_end(request_id, status_code=status, error=err_body)
         return {
             "ok": False,
             "http_status": status,
@@ -3008,13 +3275,13 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
         }
     except (URLError, socket.timeout) as e:
         msg = _sanitize_diagnostic_text(e, 200)
-        OBSERVABILITY.record_attempt(
+        observability.record_attempt(
             request_id, probe_attempt,
             outcome="failed",
             error_type="network_error",
             upstream_error_summary=msg,
         )
-        OBSERVABILITY.record_request_end(request_id, status_code=0, error=msg)
+        observability.record_request_end(request_id, status_code=0, error=msg)
         return {
             "ok": False,
             "error_type": "network_error",
@@ -3027,13 +3294,13 @@ def _probe_provider_key_once(provider: str, key_index: int, model: str = "") -> 
         }
     except Exception as e:
         msg = _sanitize_diagnostic_text(e, 200)
-        OBSERVABILITY.record_attempt(
+        observability.record_attempt(
             request_id, probe_attempt,
             outcome="failed",
             error_type="unknown",
             upstream_error_summary=msg,
         )
-        OBSERVABILITY.record_request_end(request_id, status_code=0, error=msg)
+        observability.record_request_end(request_id, status_code=0, error=msg)
         return {
             "ok": False,
             "error_type": "unknown",
@@ -3196,7 +3463,7 @@ def _discovery_fetch_provider(provider: str) -> None:
         only_provider=provider,
     )
     if _merge_provider_model_capability_from(config_ref, provider):
-        _save_router_state()
+        _schedule_save_router_state()
 
 
 MODEL_DISCOVERY_QUEUE: Optional[model_discovery_queue.ModelDiscoveryQueue] = None
@@ -3740,6 +4007,11 @@ def _client_socket_timeout_s() -> float:
         return 60.0
 
 
+_DIAG_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-]{10,})")
+_DIAG_SK_RE = re.compile(r"\b(sk-[A-Za-z0-9_\-]{8,})\b")
+_DIAG_NAMED_KEY_RE = re.compile(r"(?i)\b((?:api[_-]?key|authorization|x-api-key)[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9._\-]{10,})")
+
+
 def _sanitize_diagnostic_text(value, limit: int = 500) -> str:
     text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
     if not text:
@@ -3754,9 +4026,9 @@ def _sanitize_diagnostic_text(value, limit: int = 500) -> str:
     def named_key_repl(match):
         return f"{match.group(1)}{_mask_diag_secret(match.group(2))}"
 
-    text = re.sub(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-]{10,})", bearer_repl, text)
-    text = re.sub(r"\b(sk-[A-Za-z0-9_\-]{8,})\b", key_repl, text)
-    text = re.sub(r"(?i)\b((?:api[_-]?key|authorization|x-api-key)[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9._\-]{10,})", named_key_repl, text)
+    text = _DIAG_BEARER_RE.sub(bearer_repl, text)
+    text = _DIAG_SK_RE.sub(key_repl, text)
+    text = _DIAG_NAMED_KEY_RE.sub(named_key_repl, text)
     if len(text) > limit:
         return text[: max(0, limit - 3)].rstrip() + "..."
     return text
@@ -4420,9 +4692,20 @@ def _request_raw_once_with_timing(attempt, payload, *, proxy_url=None, remaining
     return json.dumps(data).encode("utf-8"), first_byte_ms
 
 
+def _retry_remaining_budget(remaining_timeout_s, started_monotonic: float):
+    if remaining_timeout_s is None:
+        return None
+    try:
+        rem = float(remaining_timeout_s) - max(0.0, time.monotonic() - started_monotonic)
+        return max(1.0, rem)
+    except (TypeError, ValueError):
+        return remaining_timeout_s
+
+
 def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=None, remaining_timeout_s=None):
     same_key_retries = _same_key_retries_for_transient_errors()
     attempt_payload = payload
+    call_started = time.monotonic()
     try:
         data, first_byte_ms = _request_json_once_with_timing(
             attempt,
@@ -4453,7 +4736,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
                 attempt,
                 token_retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             payload.clear()
             payload.update(token_retry_payload)
@@ -4481,7 +4764,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
                 attempt,
                 payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return data
@@ -4497,7 +4780,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
                     attempt,
                     retry_payload,
                     proxy_url=proxy_url,
-                    remaining_timeout_s=remaining_timeout_s,
+                    remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                 )
                 _current_rt().observability.record_first_byte(request_id, first_byte_ms)
                 return data
@@ -4505,7 +4788,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
                 status, error_body, headers = _http_error_details(retry_error)
         raise CachedHTTPError(status, error_body, headers)
     except (URLError, socket.timeout) as e:
-        if same_key_retries > 0:
+        if same_key_retries > 0 and not isinstance(e, (socket.timeout, TimeoutError)):
             print(
                 f"[proxy] same-key retry req={request_id} {_h(attempt.provider)} "
                 f"error={type(e).__name__}",
@@ -4516,7 +4799,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
                 attempt,
                 retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return data
@@ -4526,6 +4809,7 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
 def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=None, remaining_timeout_s=None):
     same_key_retries = _same_key_retries_for_transient_errors()
     attempt_payload = payload
+    call_started = time.monotonic()
     try:
         raw, first_byte_ms = _request_raw_once_with_timing(
             attempt,
@@ -4556,7 +4840,7 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
                 attempt,
                 token_retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             payload.clear()
             payload.update(token_retry_payload)
@@ -4584,7 +4868,7 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
                 attempt,
                 payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return raw
@@ -4600,7 +4884,7 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
                     attempt,
                     retry_payload,
                     proxy_url=proxy_url,
-                    remaining_timeout_s=remaining_timeout_s,
+                    remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                 )
                 _current_rt().observability.record_first_byte(request_id, first_byte_ms)
                 return raw
@@ -4608,7 +4892,7 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
                 status, error_body, headers = _http_error_details(retry_error)
         raise CachedHTTPError(status, error_body, headers)
     except (URLError, socket.timeout) as e:
-        if same_key_retries > 0:
+        if same_key_retries > 0 and not isinstance(e, (socket.timeout, TimeoutError)):
             print(
                 f"[proxy] same-key raw retry req={request_id} {_h(attempt.provider)} "
                 f"error={type(e).__name__}",
@@ -4619,7 +4903,7 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
                 attempt,
                 retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
             )
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return raw
@@ -4973,6 +5257,7 @@ def _open_stream_with_compat_retry(
     same_key_retries = _same_key_retries_for_transient_errors()
     attempt_payload = payload
     started_at = attempt_started_at or time.time()
+    call_started = time.monotonic()
 
     def first_event_remaining():
         return _remaining_first_event_timeout(started_at, first_byte_timeout_s)
@@ -5008,7 +5293,7 @@ def _open_stream_with_compat_retry(
                 attempt.headers,
                 token_retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                 first_byte_timeout_s=first_event_remaining(),
             )
             payload.clear()
@@ -5037,7 +5322,7 @@ def _open_stream_with_compat_retry(
                 attempt.headers,
                 payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                 first_byte_timeout_s=first_event_remaining(),
             )
         if same_key_retries > 0 and _is_same_key_retryable_http(status, error_body, attempt_payload.get("model", "")):
@@ -5053,14 +5338,14 @@ def _open_stream_with_compat_retry(
                     attempt.headers,
                     retry_payload,
                     proxy_url=proxy_url,
-                    remaining_timeout_s=remaining_timeout_s,
+                    remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                     first_byte_timeout_s=first_event_remaining(),
                 )
             except HTTPError as retry_error:
                 status, error_body, headers = _http_error_details(retry_error)
         raise CachedHTTPError(status, error_body, headers)
-    except (URLError, socket.timeout):
-        if same_key_retries > 0:
+    except (URLError, socket.timeout) as e:
+        if same_key_retries > 0 and not isinstance(e, (socket.timeout, TimeoutError)):
             print(
                 f"[proxy] same-key stream retry req={request_id} {_h(attempt.provider)} transport_error",
                 flush=True,
@@ -5071,7 +5356,7 @@ def _open_stream_with_compat_retry(
                 attempt.headers,
                 retry_payload,
                 proxy_url=proxy_url,
-                remaining_timeout_s=remaining_timeout_s,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
                 first_byte_timeout_s=first_event_remaining(),
             )
         raise
@@ -5093,12 +5378,12 @@ def _stream_prefetch_bounds():
     return max_lines, max_bytes
 
 
-def _prefetch_first_stream_line(upstream, timeout_s):
+def _prefetch_first_stream_line(upstream, timeout_s, *, client_disconnect_fn=None):
     max_lines, max_bytes = _stream_prefetch_bounds()
-    return prefetch_first_stream_line(upstream, timeout_s)
+    return prefetch_first_stream_line(upstream, timeout_s, client_disconnect_fn=client_disconnect_fn)
 
 
-def _prefetch_initial_stream_lines(upstream, timeout_s):
+def _prefetch_initial_stream_lines(upstream, timeout_s, *, client_disconnect_fn=None):
     # prefetch_initial_stream_lines only buffers skipped lines when
     # preserve_skipped=True (native pass-through). The bounds protect that path.
     max_lines, max_bytes = _stream_prefetch_bounds()
@@ -5108,6 +5393,7 @@ def _prefetch_initial_stream_lines(upstream, timeout_s):
         preserve_skipped=True,
         max_skipped_lines=max_lines,
         max_skipped_bytes=max_bytes,
+        client_disconnect_fn=client_disconnect_fn,
     )
 
 
@@ -5189,27 +5475,37 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             pass
 
     def _resp_json(self, data, status=200, extra_headers=None, etag=False):
-        b = json.dumps(data).encode()
+        b = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         try:
+            headers_obj = getattr(self, "headers", None)
+            if_none_match = headers_obj.get("If-None-Match") if headers_obj is not None else None
+            accept_enc = str(headers_obj.get("Accept-Encoding") or "").lower() if headers_obj is not None else ""
             response_etag = None
             if etag and status == 200:
                 import hashlib
                 response_etag = '"' + hashlib.sha256(b).hexdigest() + '"'
-                if self.headers.get("If-None-Match") == response_etag:
+                if if_none_match == response_etag:
                     self.send_response(304)
                     self.send_header("ETag", response_etag)
                     self.end_headers()
                     return
+            payload_bytes = b
+            use_gzip = len(b) >= 2048 and "gzip" in accept_enc
+            if use_gzip:
+                payload_bytes = gzip.compress(b, compresslevel=4)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             if response_etag:
                 self.send_header("ETag", response_etag)
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, _header_safe(v))
             self.end_headers()
-            self.wfile.write(b)
+            self.wfile.write(payload_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, UnicodeEncodeError):
             # Client disconnected while receiving the response. UnicodeEncodeError
             # is a ValueError, not an OSError, and would otherwise escape to the
@@ -5276,11 +5572,56 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         filename, content_type = allowed[endpoint]
         path = os.path.join(os.path.dirname(__file__), "dashboard", filename)
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            st = os.stat(path)
         except OSError:
             return self._resp_json({"error": {"message": f"dashboard asset missing: {endpoint}"}}, 404)
-        return self._resp_bytes(data, content_type=content_type)
+
+        cache_sig = (int(st.st_mtime_ns), int(st.st_size))
+        with _DASHBOARD_ASSET_CACHE_LOCK:
+            cached = _DASHBOARD_ASSET_CACHE.get(endpoint)
+        if cached is not None and cached[:2] == cache_sig:
+            _, _, data, gz_data, asset_etag = cached
+        else:
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self._resp_json({"error": {"message": f"dashboard asset missing: {endpoint}"}}, 404)
+            import hashlib
+            asset_etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+            gz_data = gzip.compress(data, compresslevel=5) if len(data) >= 1024 else None
+            with _DASHBOARD_ASSET_CACHE_LOCK:
+                _DASHBOARD_ASSET_CACHE[endpoint] = (cache_sig[0], cache_sig[1], data, gz_data, asset_etag)
+
+        headers_obj = getattr(self, "headers", None)
+        if_none_match = headers_obj.get("If-None-Match") if headers_obj is not None else None
+        if if_none_match == asset_etag:
+            try:
+                self.send_response(304)
+                self.send_header("ETag", asset_etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            return
+
+        accept_enc = str(headers_obj.get("Accept-Encoding") or "").lower() if headers_obj is not None else ""
+        if gz_data is not None and "gzip" in accept_enc:
+            return self._resp_bytes(
+                gz_data,
+                content_type=content_type,
+                extra_headers={
+                    "Cache-Control": "no-cache",
+                    "ETag": asset_etag,
+                    "Content-Encoding": "gzip",
+                    "Vary": "Accept-Encoding",
+                },
+            )
+        return self._resp_bytes(
+            data,
+            content_type=content_type,
+            extra_headers={"Cache-Control": "no-cache", "ETag": asset_etag},
+        )
 
     def _read_body_bounded(self):
         """Read the request body defensively.
@@ -5507,6 +5848,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         resolved_model = resolve_model(original_model or "", rt.config)
         canonical_model = resolved_model
         routing_trace = RoutingTrace()
+        compatibility_profile = request_compatibility_profile(req, client_format=CHAT)
         OBSERVABILITY.record_request_start(
             request_id,
             client_format=CHAT,
@@ -5520,7 +5862,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             **_observability_request_meta(
                 self,
                 CONFIG,
-                request_compatibility_profile(req, client_format=CHAT),
+                compatibility_profile,
             ),
         )
         msgs_count = len(req.get("messages", []))
@@ -5536,7 +5878,6 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         routing_cfg = CONFIG.get("routing") or {}
         connect_t = int(routing_cfg.get("connect_timeout_s", 15))
         read_t = int(routing_cfg.get("read_timeout_s", 120))
-        compatibility_profile = request_compatibility_profile(req, client_format=CHAT)
         first_event_per_attempt_t, first_event_total_t = _first_event_budgets(CONFIG, compatibility_profile)
         first_event_deadline = total_start + first_event_total_t
         max_attempts = int(routing_cfg.get("max_attempts", 6))
@@ -5550,6 +5891,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             print(f"[proxy] req={request_id} format exclusions={blocked_formats}", flush=True)
         prepared_payloads = {}
         last_empty_output = None
+        disconnect_fn = lambda: _is_client_disconnected(getattr(self, "connection", None))
 
         for attempt in ROUTER.iter_attempts(
             canonical_model,
@@ -5562,6 +5904,10 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             allowed_providers=_client_key_allowed_providers(original_model),
             routing_trace=routing_trace,
         ):
+            if has_attempt and disconnect_fn():
+                print(f"[proxy] CLIENT DISCONNECTED req={request_id} before failover", flush=True)
+                OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                return
             has_attempt = True
             elapsed = time.time() - total_start
             remaining = max(connect_t, int(max_budget - elapsed))
@@ -5648,7 +5994,9 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     if attempt.upstream_format == CHAT and _native_stream_mode(CONFIG) == "guarded":
                         initial_lines = None
                     else:
-                        initial_lines = _prefetch_initial_stream_lines(upstream_conn, first_event_remaining)
+                        initial_lines = _prefetch_initial_stream_lines(
+                            upstream_conn, first_event_remaining, client_disconnect_fn=disconnect_fn
+                        )
                     first_event_ms = _attempt_first_byte_ms(attempt_started)
                     generation_wait_ms = max(0, first_event_ms - upstream_headers_ms)
                     OBSERVABILITY.record_first_byte(request_id)
@@ -5665,6 +6013,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     interval_ms, flush_bytes = _stream_flush_policy()
                     from stream_adapters import BufferedSSEWriter
                     bwfile = BufferedSSEWriter(self.wfile, interval_ms, flush_bytes)
+                    _stream_aborted = False
 
                     try:
                         if attempt.upstream_format == CHAT:
@@ -5709,8 +6058,12 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                                 conversion_context=conversion_context,
                                 on_conversion_error=stream_conversion_recorder,
                             )
+                    except ClientDisconnectError:
+                        _stream_aborted = True
+                        raise
                     finally:
-                        bwfile.force_flush()
+                        if not _stream_aborted:
+                            bwfile.force_flush()
 
                     if stream_resp is None:
                         failure = _record_stream_result_failure(
@@ -5719,7 +6072,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                         )
                         OBSERVABILITY.record_request_end(request_id, status_code=502, error=failure)
                         return
-                    ROUTER.report_success(attempt)
+                    _router_report_success(ROUTER, attempt, latency_ms=first_event_ms)
                     OBSERVABILITY.record_attempt(
                         request_id,
                         attempt,
@@ -5779,14 +6132,15 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     )
                     last_empty_output = (attempt, raw_response, client_response, key_masked)
                     continue
-                ROUTER.report_success(attempt)
+                first_byte_ms = _attempt_first_byte_ms(attempt_started)
+                _router_report_success(ROUTER, attempt, latency_ms=first_byte_ms)
                 OBSERVABILITY.record_attempt(
                     request_id,
                     attempt,
                     outcome="success",
                     usage=_response_usage(client_response, upstream_data),
                     duration_ms=_attempt_duration_ms(attempt_started),
-                    first_byte_ms=_attempt_first_byte_ms(attempt_started),
+                    first_byte_ms=first_byte_ms,
                     parameter_adaptations=attempt_parameter_adaptations,
                 )
                 OBSERVABILITY.record_request_end(request_id, status_code=200)
@@ -5823,6 +6177,11 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 if decision.stop_attempts:
                     break
                 continue
+
+            except ClientDisconnectError as e:
+                print(f"[proxy] CLIENT DISCONNECTED req={request_id}: {type(e).__name__}", flush=True)
+                OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                return
 
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
                 if response_started:
@@ -5949,6 +6308,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         resolved_model = resolve_model(original_model or "", rt.config)
         canonical_model = resolved_model
         routing_trace = RoutingTrace()
+        compatibility_profile = request_compatibility_profile(req, client_format=RESPONSES)
         OBSERVABILITY.record_request_start(
             request_id,
             client_format=RESPONSES,
@@ -5962,7 +6322,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             **_observability_request_meta(
                 self,
                 CONFIG,
-                request_compatibility_profile(req, client_format=RESPONSES),
+                compatibility_profile,
             ),
         )
         semantic_conversion_mode = _semantic_conversion_mode(CONFIG)
@@ -5970,7 +6330,6 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             routing_trace, req, client_format=RESPONSES, candidate_formats=[RESPONSES, CHAT, ANTHROPIC, GOOGLE],
             mode=semantic_conversion_mode,
         )
-        compatibility_profile = request_compatibility_profile(req, client_format=RESPONSES)
         attempt_errors = []
         conversion_failures = []
         log_each = bool((CONFIG.get("observability") or {}).get("log_provider_on_each_request", False))
@@ -5991,6 +6350,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
         max_budget = (connect_t + read_t) * min(3, max(1, max_attempts))
         prepared_payloads = {}
         last_empty_output = None
+        disconnect_fn = lambda: _is_client_disconnected(getattr(self, "connection", None))
 
         for attempt in ROUTER.iter_attempts(
             canonical_model,
@@ -6003,6 +6363,10 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             allowed_providers=_client_key_allowed_providers(original_model),
             routing_trace=routing_trace,
         ):
+            if has_attempt and disconnect_fn():
+                print(f"[proxy] CLIENT DISCONNECTED req={request_id} before failover", flush=True)
+                OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                return
             has_attempt = True
             elapsed = time.time() - total_start
             remaining = max(connect_t, int(max_budget - elapsed))
@@ -6086,9 +6450,13 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     if attempt.upstream_format == RESPONSES and _native_stream_mode(CONFIG) == "guarded":
                         initial_lines = None
                     elif attempt.upstream_format in (RESPONSES, ANTHROPIC, GOOGLE):
-                        initial_lines = _prefetch_initial_stream_lines(upstream_conn, first_event_remaining)
+                        initial_lines = _prefetch_initial_stream_lines(
+                            upstream_conn, first_event_remaining, client_disconnect_fn=disconnect_fn
+                        )
                     else:
-                        first_line = _prefetch_first_stream_line(upstream_conn, first_event_remaining)
+                        first_line = _prefetch_first_stream_line(
+                            upstream_conn, first_event_remaining, client_disconnect_fn=disconnect_fn
+                        )
                         initial_lines = [first_line] if first_line else None
                     first_event_ms = _attempt_first_byte_ms(attempt_started)
                     generation_wait_ms = max(0, first_event_ms - upstream_headers_ms)
@@ -6106,6 +6474,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     interval_ms, flush_bytes = _stream_flush_policy()
                     from stream_adapters import BufferedSSEWriter
                     bwfile = BufferedSSEWriter(self.wfile, interval_ms, flush_bytes)
+                    _stream_aborted = False
 
                     stream_resp = None
                     try:
@@ -6152,8 +6521,12 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                                 conversion_context=conversion_context,
                                 on_conversion_error=stream_conversion_recorder,
                             )
+                    except ClientDisconnectError:
+                        _stream_aborted = True
+                        raise
                     finally:
-                        bwfile.force_flush()
+                        if not _stream_aborted:
+                            bwfile.force_flush()
 
                     if stream_resp is None:
                         failure = _record_stream_result_failure(
@@ -6162,7 +6535,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                         )
                         OBSERVABILITY.record_request_end(request_id, status_code=502, error=failure)
                         return
-                    ROUTER.report_success(attempt)
+                    _router_report_success(ROUTER, attempt, latency_ms=first_event_ms)
                     OBSERVABILITY.record_attempt(
                         request_id,
                         attempt,
@@ -6222,14 +6595,15 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     )
                     last_empty_output = (attempt, raw_response, client_response, key_masked)
                     continue
-                ROUTER.report_success(attempt)
+                first_byte_ms = _attempt_first_byte_ms(attempt_started)
+                _router_report_success(ROUTER, attempt, latency_ms=first_byte_ms)
                 OBSERVABILITY.record_attempt(
                     request_id,
                     attempt,
                     outcome="success",
                     usage=_response_usage(client_response, upstream_data),
                     duration_ms=_attempt_duration_ms(attempt_started),
-                    first_byte_ms=_attempt_first_byte_ms(attempt_started),
+                    first_byte_ms=first_byte_ms,
                     parameter_adaptations=attempt_parameter_adaptations,
                 )
                 OBSERVABILITY.record_request_end(request_id, status_code=200)
@@ -6266,6 +6640,11 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 if decision.stop_attempts:
                     break
                 continue
+
+            except ClientDisconnectError as e:
+                print(f"[proxy] CLIENT DISCONNECTED req={request_id}: {type(e).__name__}", flush=True)
+                OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                return
 
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
                 if response_started:
@@ -6458,7 +6837,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     remaining_timeout_s=remaining,
                 )
                 OBSERVABILITY.record_first_byte(request_id, first_byte_ms)
-                ROUTER.report_success(attempt)
+                _router_report_success(ROUTER, attempt, latency_ms=first_byte_ms)
                 OBSERVABILITY.record_attempt(
                     request_id,
                     attempt,
@@ -6694,6 +7073,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 print(f"[proxy] model alias: {original_model} -> {resolved_model}", flush=True)
             canonical_model = resolved_model
             routing_trace = RoutingTrace()
+            compatibility_profile = request_compatibility_profile(req, client_format=ANTHROPIC)
             OBSERVABILITY.record_request_start(
                 request_id,
                 client_format=ANTHROPIC,
@@ -6707,7 +7087,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 **_observability_request_meta(
                     self,
                     CONFIG,
-                    request_compatibility_profile(req, client_format=ANTHROPIC),
+                    compatibility_profile,
                 ),
             )
 
@@ -6738,7 +7118,6 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             routing_cfg = (CONFIG.get("routing") or {})
             connect_t = int(routing_cfg.get("connect_timeout_s", 15))
             read_t = int(routing_cfg.get("read_timeout_s", 120))
-            compatibility_profile = request_compatibility_profile(req, client_format=ANTHROPIC)
             first_event_per_attempt_t, first_event_total_t = _first_event_budgets(CONFIG, compatibility_profile)
             first_event_deadline = total_start + first_event_total_t
             max_attempts = int(routing_cfg.get("max_attempts", 6))
@@ -6754,6 +7133,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 print(f"[proxy] req={request_id} format exclusions={blocked_formats}", flush=True)
             prepared_payloads = {}
             last_empty_output = None
+            disconnect_fn = lambda: _is_client_disconnected(getattr(self, "connection", None))
             for attempt in ROUTER.iter_attempts(
                 canonical_model,
                 bool(is_stream),
@@ -6765,11 +7145,14 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 allowed_providers=_client_key_allowed_providers(original_model),
                 routing_trace=routing_trace,
             ):
+                if has_attempt and disconnect_fn():
+                    print(f"[proxy] CLIENT DISCONNECTED req={request_id} before failover", flush=True)
+                    OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                    return
                 has_attempt = True
                 # Shrink per-attempt timeout as total routing budget is consumed.
                 elapsed = time.time() - total_start
                 remaining = max(connect_t, int(max_budget - elapsed))
-                has_attempt = True
                 key_masked = ROUTER.masked_key(attempt.key)
                 if log_each:
                     proxy_tag = f" proxy={mask_proxy_url(attempt.proxy_url)}" if attempt.proxy_url else " proxy=direct"
@@ -6843,9 +7226,13 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                         if attempt.upstream_format == ANTHROPIC and _native_stream_mode(CONFIG) == "guarded":
                             initial_lines = None
                         elif attempt.upstream_format in (ANTHROPIC, RESPONSES, GOOGLE):
-                            initial_lines = _prefetch_initial_stream_lines(upstream_conn, first_event_remaining)
+                            initial_lines = _prefetch_initial_stream_lines(
+                                upstream_conn, first_event_remaining, client_disconnect_fn=disconnect_fn
+                            )
                         else:
-                            first_line = _prefetch_first_stream_line(upstream_conn, first_event_remaining)
+                            first_line = _prefetch_first_stream_line(
+                                upstream_conn, first_event_remaining, client_disconnect_fn=disconnect_fn
+                            )
                             initial_lines = [first_line] if first_line else None
                         first_event_ms = _attempt_first_byte_ms(attempt_started)
                         generation_wait_ms = max(0, first_event_ms - upstream_headers_ms)
@@ -6863,6 +7250,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                         interval_ms, flush_bytes = _stream_flush_policy()
                         from stream_adapters import BufferedSSEWriter
                         bwfile = BufferedSSEWriter(self.wfile, interval_ms, flush_bytes)
+                        _stream_aborted = False
 
                         try:
                             if attempt.upstream_format == "anthropic_messages":
@@ -6908,8 +7296,12 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                                     conversion_context=conversion_context,
                                     on_conversion_error=stream_conversion_recorder,
                                 )
+                        except ClientDisconnectError:
+                            _stream_aborted = True
+                            raise
                         finally:
-                            bwfile.force_flush()
+                            if not _stream_aborted:
+                                bwfile.force_flush()
 
                         if anth_resp is None:
                             failure = _record_stream_result_failure(
@@ -6918,7 +7310,7 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                             )
                             OBSERVABILITY.record_request_end(request_id, status_code=502, error=failure)
                             return
-                        ROUTER.report_success(attempt)
+                        _router_report_success(ROUTER, attempt, latency_ms=first_event_ms)
                         OBSERVABILITY.record_attempt(
                             request_id,
                             attempt,
@@ -6976,14 +7368,15 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                         )
                         last_empty_output = (attempt, raw_response, anth_resp, key_masked)
                         continue
-                    ROUTER.report_success(attempt)
+                    first_byte_ms = _attempt_first_byte_ms(attempt_started)
+                    _router_report_success(ROUTER, attempt, latency_ms=first_byte_ms)
                     OBSERVABILITY.record_attempt(
                         request_id,
                         attempt,
                         outcome="success",
                         usage=_response_usage(anth_resp, upstream_data),
                         duration_ms=_attempt_duration_ms(attempt_started),
-                        first_byte_ms=_attempt_first_byte_ms(attempt_started),
+                        first_byte_ms=first_byte_ms,
                         parameter_adaptations=attempt_parameter_adaptations,
                     )
                     OBSERVABILITY.record_request_end(request_id, status_code=200)
@@ -7050,6 +7443,11 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                     if decision.stop_attempts:
                         break
                     continue
+
+                except ClientDisconnectError as e:
+                    print(f"[proxy] CLIENT DISCONNECTED req={request_id}: {type(e).__name__}", flush=True)
+                    OBSERVABILITY.record_request_end(request_id, status_code=499, error="client_disconnected")
+                    return
 
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as e:
                     if response_started:

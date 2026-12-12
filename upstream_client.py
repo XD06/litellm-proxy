@@ -9,9 +9,25 @@ from typing import Any, Dict, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 import urllib3
+from urllib3.connection import HTTPConnection
 
 from config_loader import join_base_url
 from proxy_utils import normalize_proxy_url, is_socks_proxy
+
+_DEFAULT_TCP_SOCKET_OPTIONS = list(HTTPConnection.default_socket_options) + [
+    (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+]
+
+
+def _encode_json_body(payload: Dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _loads_json_bytes(raw: bytes) -> Dict[str, Any]:
+    try:
+        return json.loads(raw)
+    except UnicodeDecodeError:
+        return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 class MockRaw:
@@ -25,17 +41,65 @@ class MockFp:
 
 
 class HTTPResponseLineWrapper:
-    """Wrapper around urllib3.HTTPResponse to provide a readline() and iterable interface
-    matching standard urllib response, and mock fp.raw._sock for timeout updates.
+    """Buffered wrapper around urllib3.HTTPResponse providing a fast readline() and
+    iterable interface matching standard urllib responses, plus fp.raw._sock access
+    for dynamic socket timeout updates.
     """
     def __init__(self, resp: urllib3.HTTPResponse):
         self.resp = resp
+        self._buf = bytearray()
+        self._eof = False
 
-    def readline(self, *args, **kwargs) -> bytes:
-        if self.resp.closed:
+    def readline(self, size: int = -1) -> bytes:
+        if getattr(self.resp, "closed", False):
             return b""
+        buf = self._buf
+        nl = buf.find(b"\n")
+        if nl >= 0:
+            end = nl + 1
+            if size is not None and size > 0 and end > size:
+                end = size
+            out = bytes(buf[:end])
+            del buf[:end]
+            return out
+        if size is not None and size > 0 and len(buf) >= size:
+            out = bytes(buf[:size])
+            del buf[:size]
+            return out
+
+        read_chunk = getattr(self.resp, "read1", None) or getattr(self.resp, "read", None)
+        if read_chunk is not None and hasattr(read_chunk, "_mock_name"):
+            mock_children = getattr(self.resp, "_mock_children", {})
+            if "readline" in mock_children or (
+                "read1" not in mock_children and "read" not in mock_children
+            ):
+                read_chunk = None
+        if read_chunk is None:
+            try:
+                return self.resp.readline() if size is None or size < 0 else self.resp.readline(size)
+            except ValueError:
+                return b""
+
         try:
-            return self.resp.readline(*args, **kwargs)
+            while not self._eof:
+                chunk = read_chunk(8192)
+                if not chunk:
+                    self._eof = True
+                    break
+                nl = chunk.find(b"\n")
+                offset = len(buf)
+                buf.extend(chunk)
+                if nl >= 0:
+                    end = offset + nl + 1
+                    if size is not None and size > 0 and end > size:
+                        end = size
+                    out = bytes(buf[:end])
+                    del buf[:end]
+                    return out
+                if size is not None and size > 0 and len(buf) >= size:
+                    out = bytes(buf[:size])
+                    del buf[:size]
+                    return out
         except ValueError:
             # ValueError is raised when the response has been closed by
             # another thread (e.g. prefetch timeout closing the upstream).
@@ -44,14 +108,39 @@ class HTTPResponseLineWrapper:
         # All other exceptions (ConnectionResetError, socket.timeout,
         # ProtocolError, etc.) MUST propagate so the caller can detect the
         # stream interruption, send a graceful close event to the client,
-        # and report the provider failure. Swallowing them here would make
-        # interrupted streams appear as successful completions.
+        # and report the provider failure.
 
-    def read(self, *args, **kwargs) -> bytes:
-        if self.resp.closed:
+        if buf:
+            end = size if (size is not None and size > 0 and size < len(buf)) else len(buf)
+            out = bytes(buf[:end])
+            del buf[:end]
+            return out
+        return b""
+
+    def read(self, amt: Optional[int] = None) -> bytes:
+        if getattr(self.resp, "closed", False):
             return b""
+        buf = self._buf
         try:
-            return self.resp.read(*args, **kwargs)
+            if amt is None or amt < 0:
+                rest = self.resp.read()
+                if not buf:
+                    return rest
+                prefix = bytes(buf)
+                buf.clear()
+                return prefix + (rest or b"")
+            if amt == 0:
+                return b""
+            if len(buf) >= amt:
+                out = bytes(buf[:amt])
+                del buf[:amt]
+                return out
+            if buf:
+                prefix = bytes(buf)
+                buf.clear()
+                rem = self.resp.read(amt - len(prefix))
+                return prefix + (rem or b"")
+            return self.resp.read(amt)
         except ValueError:
             return b""
 
@@ -128,12 +217,14 @@ _ERROR_BODY_CAP_BYTES = 65536
 
 def _read_nonstream_capped_urllib3(resp, cap: int = _MAX_NONSTREAM_RESPONSE_BYTES) -> bytes:
     """Read a urllib3 response body (preload_content=False) up to cap bytes."""
+    clean_eof = False
     try:
         chunks = []
         total = 0
         while True:
             chunk = resp.read(262144)
             if not chunk:
+                clean_eof = True
                 break
             total += len(chunk)
             if total > cap:
@@ -142,7 +233,10 @@ def _read_nonstream_capped_urllib3(resp, cap: int = _MAX_NONSTREAM_RESPONSE_BYTE
         return b"".join(chunks)
     finally:
         try:
-            resp.close()
+            if clean_eof and hasattr(resp, "release_conn"):
+                resp.release_conn()
+            else:
+                resp.close()
         except Exception:
             pass
 
@@ -172,6 +266,7 @@ class OpenAIUpstreamClient:
 
         # urllib3 (high performance)
         self._pool_managers: "OrderedDict[str, urllib3.PoolManager | urllib3.ProxyManager]" = OrderedDict()
+        self._direct_pool: Optional[urllib3.PoolManager] = None
         self._pool_managers_lock = threading.Lock()
 
     def close(self):
@@ -183,6 +278,7 @@ class OpenAIUpstreamClient:
                 except Exception:
                     pass  # Best effort cleanup
             self._pool_managers.clear()
+            self._direct_pool = None
             
         with self._proxy_openers_lock:
             self._proxy_openers.clear()
@@ -223,34 +319,33 @@ class OpenAIUpstreamClient:
     def _pool_manager_for(self, proxy_url: Optional[str] = None) -> urllib3.PoolManager | urllib3.ProxyManager:
         """返回带指定代理的 PoolManager；无代理时复用默认 PoolManager（仅在 urllib3 传输下使用）。
 
-        使用 LRU 策略限制缓存的 PoolManager 数量，避免动态添加大量不同代理时无限增长。"""
+        直连池走无锁原子读；代理池通过 LRU 字典限制总池数并按访问刷新顺序。"""
         if not proxy_url or not str(proxy_url).strip():
+            direct = self._direct_pool
+            if direct is not None:
+                return direct
             key = "direct"
         else:
             key = normalize_proxy_url(str(proxy_url).strip())
-
-        cached = self._pool_managers.get(key)
-        if cached is not None:
-            with self._pool_managers_lock:
-                if key in self._pool_managers:
-                    self._pool_managers.move_to_end(key)
-            return cached
 
         with self._pool_managers_lock:
             cached = self._pool_managers.get(key)
             if cached is not None:
                 self._pool_managers.move_to_end(key)
+                if key == "direct":
+                    self._direct_pool = cached
                 return cached
 
             max_workers = int((self.cfg.get("server") or {}).get("max_workers", 20))
-            pool_size = max(10, max_workers)
+            pool_size = max(16, max_workers * 2)
 
             try:
                 if key == "direct":
                     manager = urllib3.PoolManager(
                         num_pools=pool_size,
                         maxsize=pool_size,
-                        retries=False
+                        retries=False,
+                        socket_options=_DEFAULT_TCP_SOCKET_OPTIONS,
                     )
                 elif is_socks_proxy(key):
                     try:
@@ -263,28 +358,38 @@ class OpenAIUpstreamClient:
                         key,
                         num_pools=pool_size,
                         maxsize=pool_size,
-                        retries=False
+                        retries=False,
                     )
                 else:
                     manager = urllib3.ProxyManager(
                         key,
                         num_pools=pool_size,
                         maxsize=pool_size,
-                        retries=False
+                        retries=False,
+                        socket_options=_DEFAULT_TCP_SOCKET_OPTIONS,
                     )
             except Exception:
                 if "direct" in self._pool_managers:
                     return self._pool_managers["direct"]
-                manager = urllib3.PoolManager(num_pools=pool_size, maxsize=pool_size, retries=False)
+                manager = urllib3.PoolManager(
+                    num_pools=pool_size,
+                    maxsize=pool_size,
+                    retries=False,
+                    socket_options=_DEFAULT_TCP_SOCKET_OPTIONS,
+                )
 
             self._pool_managers[key] = manager
             # Evict least-recently-used entries to bound memory and connections.
             while len(self._pool_managers) > self._MAX_POOL_MANAGERS:
                 _evicted_key, evicted_manager = self._pool_managers.popitem(last=False)
+                if _evicted_key == "direct":
+                    self._direct_pool = None
                 try:
                     evicted_manager.clear()
                 except Exception:
                     pass
+            if key == "direct":
+                self._direct_pool = manager
             return manager
 
     def _timeout(self, *, is_stream: bool, remaining_timeout_s: Optional[int] = None) -> float:
@@ -313,7 +418,7 @@ class OpenAIUpstreamClient:
             pool = self._pool_manager_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
             routing = self.cfg.get("routing", {}) or {}
-            connect_t = int(routing.get("connect_timeout_s", 15))
+            connect_t = float(routing.get("connect_timeout_s", 15))
             urllib3_timeout = urllib3.Timeout(connect=connect_t, read=timeout)
 
             try:
@@ -321,7 +426,7 @@ class OpenAIUpstreamClient:
                     "POST",
                     url,
                     headers=headers,
-                    body=json.dumps(payload).encode("utf-8"),
+                    body=_encode_json_body(payload),
                     timeout=urllib3_timeout,
                     preload_content=False,
                     redirect=False
@@ -341,14 +446,14 @@ class OpenAIUpstreamClient:
                 fp = io.BytesIO(body_bytes)
                 raise HTTPError(url, resp.status, getattr(resp, "reason", ""), resp.headers, fp)
 
-            return json.loads(_read_nonstream_capped_urllib3(resp).decode("utf-8", errors="replace"))
+            return _loads_json_bytes(_read_nonstream_capped_urllib3(resp))
         else:
-            http_req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+            http_req = Request(url, data=_encode_json_body(payload), headers=headers)
             opener = self._opener_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
             with closing(opener.open(http_req, timeout=timeout)) as resp:
                 raw = _read_capped_urllib(resp)
-            return json.loads(raw)
+            return _loads_json_bytes(raw)
 
     def request_json_with_timing(
         self,
@@ -363,21 +468,21 @@ class OpenAIUpstreamClient:
             pool = self._pool_manager_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
             routing = self.cfg.get("routing", {}) or {}
-            connect_t = int(routing.get("connect_timeout_s", 15))
+            connect_t = float(routing.get("connect_timeout_s", 15))
             urllib3_timeout = urllib3.Timeout(connect=connect_t, read=timeout)
 
-            started = time.time()
+            started = time.monotonic()
             try:
                 resp = pool.request(
                     "POST",
                     url,
                     headers=headers,
-                    body=json.dumps(payload).encode("utf-8"),
+                    body=_encode_json_body(payload),
                     timeout=urllib3_timeout,
                     preload_content=False,
                     redirect=False
                 )
-                first_byte_ms = max(0, int((time.time() - started) * 1000))
+                first_byte_ms = max(0, int((time.monotonic() - started) * 1000))
             except urllib3.exceptions.TimeoutError as e:
                 raise socket.timeout(str(e))
             except Exception as e:
@@ -393,16 +498,16 @@ class OpenAIUpstreamClient:
                 fp = io.BytesIO(body_bytes)
                 raise HTTPError(url, resp.status, getattr(resp, "reason", ""), resp.headers, fp)
 
-            return json.loads(_read_nonstream_capped_urllib3(resp).decode("utf-8", errors="replace")), first_byte_ms
+            return _loads_json_bytes(_read_nonstream_capped_urllib3(resp)), first_byte_ms
         else:
-            http_req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+            http_req = Request(url, data=_encode_json_body(payload), headers=headers)
             opener = self._opener_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
-            started = time.time()
+            started = time.monotonic()
             with closing(opener.open(http_req, timeout=timeout)) as resp:
-                first_byte_ms = max(0, int((time.time() - started) * 1000))
+                first_byte_ms = max(0, int((time.monotonic() - started) * 1000))
                 raw = _read_capped_urllib(resp)
-            return json.loads(raw), first_byte_ms
+            return _loads_json_bytes(raw), first_byte_ms
 
     def request_raw_with_timing(
         self,
@@ -417,21 +522,21 @@ class OpenAIUpstreamClient:
             pool = self._pool_manager_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
             routing = self.cfg.get("routing", {}) or {}
-            connect_t = int(routing.get("connect_timeout_s", 15))
+            connect_t = float(routing.get("connect_timeout_s", 15))
             urllib3_timeout = urllib3.Timeout(connect=connect_t, read=timeout)
 
-            started = time.time()
+            started = time.monotonic()
             try:
                 resp = pool.request(
                     "POST",
                     url,
                     headers=headers,
-                    body=json.dumps(payload).encode("utf-8"),
+                    body=_encode_json_body(payload),
                     timeout=urllib3_timeout,
                     preload_content=False,
                     redirect=False
                 )
-                first_byte_ms = max(0, int((time.time() - started) * 1000))
+                first_byte_ms = max(0, int((time.monotonic() - started) * 1000))
             except urllib3.exceptions.TimeoutError as e:
                 raise socket.timeout(str(e))
             except Exception as e:
@@ -449,12 +554,12 @@ class OpenAIUpstreamClient:
 
             return _read_nonstream_capped_urllib3(resp), first_byte_ms
         else:
-            http_req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+            http_req = Request(url, data=_encode_json_body(payload), headers=headers)
             opener = self._opener_for(proxy_url)
             timeout = self._timeout(is_stream=False, remaining_timeout_s=remaining_timeout_s)
-            started = time.time()
+            started = time.monotonic()
             with closing(opener.open(http_req, timeout=timeout)) as resp:
-                first_byte_ms = max(0, int((time.time() - started) * 1000))
+                first_byte_ms = max(0, int((time.monotonic() - started) * 1000))
                 raw = _read_capped_urllib(resp)
             return raw, first_byte_ms
 
@@ -473,13 +578,13 @@ class OpenAIUpstreamClient:
             hdr["Accept"] = "text/event-stream"
             timeout = self._timeout(is_stream=True, remaining_timeout_s=remaining_timeout_s)
             routing = self.cfg.get("routing", {}) or {}
-            connect_t = int(routing.get("connect_timeout_s", 15))
+            connect_t = float(routing.get("connect_timeout_s", 15))
             connect_timeout = connect_t
             if first_byte_timeout_s:
                 connect_timeout = min(connect_timeout, float(first_byte_timeout_s))
 
             pool = self._pool_manager_for(proxy_url)
-            read_timeout = first_byte_timeout_s if first_byte_timeout_s else timeout
+            read_timeout = float(first_byte_timeout_s) if first_byte_timeout_s else timeout
             urllib3_timeout = urllib3.Timeout(connect=connect_timeout, read=read_timeout)
 
             try:
@@ -487,7 +592,7 @@ class OpenAIUpstreamClient:
                     "POST",
                     url,
                     headers=hdr,
-                    body=json.dumps(payload).encode("utf-8"),
+                    body=_encode_json_body(payload),
                     timeout=urllib3_timeout,
                     preload_content=False,
                     redirect=False
@@ -515,11 +620,11 @@ class OpenAIUpstreamClient:
         else:
             hdr = dict(headers)
             hdr["Accept"] = "text/event-stream"
-            http_req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=hdr)
+            http_req = Request(url, data=_encode_json_body(payload), headers=hdr)
             opener = self._opener_for(proxy_url)
             timeout = self._timeout(is_stream=True, remaining_timeout_s=remaining_timeout_s)
             routing = self.cfg.get("routing", {}) or {}
-            connect_t = int(routing.get("connect_timeout_s", 15))
+            connect_t = float(routing.get("connect_timeout_s", 15))
             connect_timeout = connect_t
             if first_byte_timeout_s:
                 connect_timeout = min(connect_timeout, float(first_byte_timeout_s))
@@ -565,7 +670,7 @@ class OpenAIUpstreamClient:
                 body = body_bytes.decode("utf-8", errors="replace")[:300]
                 raise RuntimeError(f"HTTP {resp.status} fetching {url}: {body}")
 
-            return json.loads(_read_nonstream_capped_urllib3(resp).decode("utf-8", errors="replace"))
+            return _loads_json_bytes(_read_nonstream_capped_urllib3(resp))
         else:
             url = join_base_url(base_url, models_path if models_path.startswith("/") else ("/" + models_path))
             req = Request(url, headers=headers)

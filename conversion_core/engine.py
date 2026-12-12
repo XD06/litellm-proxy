@@ -97,20 +97,39 @@ def prepare_request(
             target_format=target_format,
             details=report.as_dict(),
         )
+    if source_format == target_format:
+        agent_request = AgentRequest(
+            source_format=source_format,
+            model=str(request.get("model") or ""),
+            stream=bool(request.get("stream", False)),
+        )
+        context = _context_from_request(
+            agent_request,
+            source_format,
+            target_format,
+            report,
+            session_store=session_store,
+            session_request=original_request,
+            session_expanded_from=session_expanded_from,
+        )
+        for tool in request.get("tools") or []:
+            if isinstance(tool, dict) and tool.get("type") == "custom" and tool.get("name"):
+                context.custom_tool_names.add(str(tool["name"]))
+        return PreparedRequest(payload=request, context=context, report=report, request=agent_request)
+
     source = _codec(source_format)
     agent_request = source.parse_request(working_request, report)
-    if source_format != target_format:
-        validate_tool_history(agent_request)
-        analyze_ir_compatibility(agent_request, target_format, report)
-        if not report.allowed:
-            raise ConversionError(
-                f"cannot convert {source_format} to {target_format}: {', '.join(report.blockers)}",
-                code="conversion_blocked",
-                field=report.blockers[0],
-                source_format=source_format,
-                target_format=target_format,
-                details=report.as_dict(),
-            )
+    validate_tool_history(agent_request)
+    analyze_ir_compatibility(agent_request, target_format, report)
+    if not report.allowed:
+        raise ConversionError(
+            f"cannot convert {source_format} to {target_format}: {', '.join(report.blockers)}",
+            code="conversion_blocked",
+            field=report.blockers[0],
+            source_format=source_format,
+            target_format=target_format,
+            details=report.as_dict(),
+        )
     context = _context_from_request(
         agent_request,
         source_format,
@@ -120,22 +139,19 @@ def prepare_request(
         session_request=original_request,
         session_expanded_from=session_expanded_from,
     )
-    if source_format == target_format:
-        payload = request
-    else:
-        try:
-            payload = _codec(target_format).render_request(
-                agent_request,
-                resolve_model=resolve_model,
-                context=context,
-                report=report,
-            )
-        except ConversionError as exc:
-            if not exc.source_format:
-                exc.source_format = source_format
-            if not exc.target_format:
-                exc.target_format = target_format
-            raise
+    try:
+        payload = _codec(target_format).render_request(
+            agent_request,
+            resolve_model=resolve_model,
+            context=context,
+            report=report,
+        )
+    except ConversionError as exc:
+        if not exc.source_format:
+            exc.source_format = source_format
+        if not exc.target_format:
+            exc.target_format = target_format
+        raise
     return PreparedRequest(payload=payload, context=context, report=report, request=agent_request)
 
 

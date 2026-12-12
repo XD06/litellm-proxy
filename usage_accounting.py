@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import threading
 import re
+from functools import lru_cache
 from typing import Any, Dict, Optional, Tuple
 
 _aa = None
@@ -95,6 +96,28 @@ _OUTPUT_RATE_KEYS = (
 )
 
 
+_USAGE_KEYS = (
+    "input_tokens",
+    "uncached_input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
+_USAGE_KEY_SET = frozenset(_USAGE_KEYS)
+_DETAIL_USAGE_KEYS = (
+    "output_tokens_details",
+    "completion_tokens_details",
+    "input_tokens_details",
+    "prompt_tokens_details",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+_SPLIT_MODEL_RE = re.compile(r"[/\\\s]+")
+_NORM_MODEL_RE = re.compile(r"[^a-z0-9]+")
+
+
 def empty_usage() -> Dict[str, int]:
     return {
         "input_tokens": 0,
@@ -108,6 +131,8 @@ def empty_usage() -> Dict[str, int]:
 
 
 def safe_int(value: Any, default: int = 0) -> int:
+    if type(value) is int:
+        return value if value >= 0 else 0
     try:
         return max(0, int(value))
     except Exception:
@@ -214,17 +239,28 @@ def normalize_usage(value: Any) -> Dict[str, int]:
     }
 
 
+def has_normalized_usage(normalized: Any) -> bool:
+    if not isinstance(normalized, dict):
+        return False
+    return (
+        int(normalized.get("input_tokens") or 0) > 0
+        or int(normalized.get("output_tokens") or 0) > 0
+        or int(normalized.get("total_tokens") or 0) > 0
+    )
+
+
 def has_usage(usage: Any) -> bool:
     normalized = normalize_usage(usage)
-    return any(
-        int(normalized.get(key) or 0) > 0
-        for key in ("input_tokens", "output_tokens", "total_tokens")
+    return (
+        normalized["input_tokens"] > 0
+        or normalized["output_tokens"] > 0
+        or normalized["total_tokens"] > 0
     )
 
 
 def add_usage_totals(target: Dict[str, Any], usage: Any, *, cost_usd: Any = 0.0) -> None:
     normalized = normalize_usage(usage)
-    for key in empty_usage():
+    for key in _USAGE_KEYS:
         target[key] = safe_int(target.get(key)) + normalized[key]
     target["cost_usd"] = round(safe_float(target.get("cost_usd")) + safe_float(cost_usd), 10)
 
@@ -256,18 +292,25 @@ def _pricing_for_model(pricing: Dict[str, Any], provider_model: str) -> Dict[str
     return pricing
 
 
+@lru_cache(maxsize=512)
+def _model_lookup_keys_str(text: str) -> tuple[str, ...]:
+    if not text:
+        return ()
+    last = _SPLIT_MODEL_RE.split(text)[-1]
+    keys = [text, last]
+    for item in (text, last):
+        normalized = _NORM_MODEL_RE.sub("-", item).strip("-")
+        if normalized:
+            keys.append(normalized)
+    return tuple(dict.fromkeys(key for key in keys if key))
+
+
 def _model_lookup_keys(value: Any) -> tuple[str, ...]:
     """Return stable exact/normalized keys for a provider model identifier."""
     text = str(value or "").strip().lower()
     if not text:
         return ()
-    last = re.split(r"[/\\\s]+", text)[-1]
-    keys = [text, last]
-    for item in (text, last):
-        normalized = re.sub(r"[^a-z0-9]+", "-", item).strip("-")
-        if normalized:
-            keys.append(normalized)
-    return tuple(dict.fromkeys(key for key in keys if key))
+    return _model_lookup_keys_str(text)
 
 
 def _cached_model_slug(aa: Any, provider_model: str) -> Optional[str]:
@@ -488,9 +531,8 @@ def resolve_price_snapshot(
         return None
 
 
-def calculate_cost_usd(usage: Any, pricing_snapshot: Optional[Dict[str, Any]]) -> float:
-    normalized = normalize_usage(usage)
-    if not has_usage(normalized) or not isinstance(pricing_snapshot, dict):
+def _calculate_cost_usd_normalized(normalized: Dict[str, int], pricing_snapshot: Optional[Dict[str, Any]]) -> float:
+    if not has_normalized_usage(normalized) or not isinstance(pricing_snapshot, dict):
         return 0.0
     return round(
         normalized["uncached_input_tokens"]
@@ -507,6 +549,10 @@ def calculate_cost_usd(usage: Any, pricing_snapshot: Optional[Dict[str, Any]]) -
         / 1_000_000.0,
         10,
     )
+
+
+def calculate_cost_usd(usage: Any, pricing_snapshot: Optional[Dict[str, Any]]) -> float:
+    return _calculate_cost_usd_normalized(normalize_usage(usage), pricing_snapshot)
 
 
 def price_usage(
@@ -527,7 +573,7 @@ def price_usage(
             "pricing_snapshot": None,
         }
     return {
-        "cost_usd": calculate_cost_usd(normalized, snapshot),
+        "cost_usd": _calculate_cost_usd_normalized(normalized, snapshot),
         "cost_status": "priced" if snapshot.get("complete") else "estimated",
         "pricing_source": str(snapshot.get("source") or ""),
         "pricing_snapshot": snapshot,

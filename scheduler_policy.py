@@ -248,18 +248,41 @@ def _decision(
     )
 
 
-def is_model_not_found_error(error_body: str, model_name: str) -> bool:
-    if not model_name:
-        return False
+_UNSET = object()
+
+
+def _parse_error_json(error_body: str) -> Any:
     try:
-        data = json.loads(error_body)
+        return json.loads(error_body)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return _UNSET
+
+
+def _error_text_from_parsed(
+    error_body: str,
+    *,
+    include_type_code: bool = True,
+    parsed_data: Any = _UNSET,
+) -> str:
+    data = _parse_error_json(error_body) if parsed_data is _UNSET else parsed_data
+    if isinstance(data, dict):
         err = data.get("error") or {}
         if isinstance(err, dict):
-            text = (err.get("message") or err.get("type") or err.get("code") or "").lower()
-        else:
-            text = str(err).lower()
-    except (json.JSONDecodeError, ValueError):
-        text = str(error_body or "").lower()
+            if include_type_code:
+                return (err.get("message") or err.get("type") or err.get("code") or "")
+            return (err.get("message") or "")
+        return str(err)
+    return str(error_body or "")
+
+
+def is_model_not_found_error(
+    error_body: str, model_name: str, *, _parsed_data: Any = _UNSET
+) -> bool:
+    if not model_name:
+        return False
+    text = _error_text_from_parsed(
+        error_body, include_type_code=True, parsed_data=_parsed_data
+    ).lower()
     keywords = [
         "not found",
         "does not exist",
@@ -273,23 +296,19 @@ def is_model_not_found_error(error_body: str, model_name: str) -> bool:
     return any(kw in text for kw in keywords)
 
 
-def is_reasoning_content_error(error_body: str) -> bool:
-    try:
-        data = json.loads(error_body)
-        err = data.get("error") or {}
-        msg = (err.get("message") or "") if isinstance(err, dict) else str(err)
-    except (json.JSONDecodeError, ValueError):
-        msg = str(error_body or "")
+def is_reasoning_content_error(error_body: str, *, _parsed_data: Any = _UNSET) -> bool:
+    msg = _error_text_from_parsed(
+        error_body, include_type_code=False, parsed_data=_parsed_data
+    )
     return "reasoning_content" in msg.lower()
 
 
-def is_tool_choice_unsupported_error(error_body: str) -> bool:
-    try:
-        data = json.loads(error_body)
-        err = data.get("error") or {}
-        msg = (err.get("message") or err.get("type") or err.get("code") or "") if isinstance(err, dict) else str(err)
-    except (json.JSONDecodeError, ValueError):
-        msg = str(error_body or "")
+def is_tool_choice_unsupported_error(
+    error_body: str, *, _parsed_data: Any = _UNSET
+) -> bool:
+    msg = _error_text_from_parsed(
+        error_body, include_type_code=True, parsed_data=_parsed_data
+    )
     text = msg.lower().replace("-", "_")
     return "tool_choice" in text and (
         "thinking mode" in text
@@ -300,13 +319,12 @@ def is_tool_choice_unsupported_error(error_body: str) -> bool:
     )
 
 
-def is_thinking_content_required_error(error_body: str) -> bool:
-    try:
-        data = json.loads(error_body)
-        err = data.get("error") or {}
-        msg = (err.get("message") or err.get("type") or err.get("code") or "") if isinstance(err, dict) else str(err)
-    except (json.JSONDecodeError, ValueError):
-        msg = str(error_body or "")
+def is_thinking_content_required_error(
+    error_body: str, *, _parsed_data: Any = _UNSET
+) -> bool:
+    msg = _error_text_from_parsed(
+        error_body, include_type_code=True, parsed_data=_parsed_data
+    )
     text = msg.lower().replace("-", "_")
     return (
         ("content[].thinking" in text or "thinking" in text)
@@ -350,11 +368,12 @@ def classify_http_error(
     if status == 402:
         return _decision(config, "quota_or_balance", True, "quota_or_balance")
     if status in (400, 404):
-        if is_tool_choice_unsupported_error(error_body):
+        parsed_data = _parse_error_json(error_body)
+        if is_tool_choice_unsupported_error(error_body, _parsed_data=parsed_data):
             return _decision(config, "provider_compat", True, "tool_choice_unsupported")
-        if is_thinking_content_required_error(error_body):
+        if is_thinking_content_required_error(error_body, _parsed_data=parsed_data):
             return _decision(config, "provider_compat", True, "thinking_content_required")
-        if is_model_not_found_error(error_body, model_name):
+        if is_model_not_found_error(error_body, model_name, _parsed_data=parsed_data):
             # Don't stop the entire attempt loop — different providers may
             # support different models.  retryable=False means this provider
             # won't be retried, but the next provider should still be tried.

@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import ipaddress
 import re
@@ -199,14 +200,23 @@ def _normalized_ip(value: Any) -> str:
         return ""
 
 
-def _trusted_networks(values: Any) -> list:
+@lru_cache(maxsize=32)
+def _trusted_networks_cached(values_tuple: tuple) -> tuple:
     out = []
-    for value in values if isinstance(values, list) else []:
+    for text in values_tuple:
+        if not text:
+            continue
         try:
-            out.append(ipaddress.ip_network(str(value or "").strip(), strict=False))
+            out.append(ipaddress.ip_network(text, strict=False))
         except ValueError:
             continue
-    return out
+    return tuple(out)
+
+
+def _trusted_networks(values: Any) -> list:
+    if not isinstance(values, list) or not values:
+        return []
+    return list(_trusted_networks_cached(tuple(str(v or "").strip() for v in values)))
 
 
 def _ip_is_trusted(value: str, networks: list) -> bool:
