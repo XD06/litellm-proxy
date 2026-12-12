@@ -13,7 +13,7 @@ import copy, gzip, json, os, uuid, datetime, socket, select, concurrent.futures,
 import dataclasses
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.request import Request
 from urllib.error import HTTPError, URLError
 
