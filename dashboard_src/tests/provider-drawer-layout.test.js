@@ -392,6 +392,24 @@ try {
   const cappedList = catalogOf(providerDrawerModels({ name: "p", config: {}, capability: { status: "ok" }, modelItems: discovered(PROVIDER_MODEL_LIST_LIMIT + 5, "m") }));
   results.push({ label: "cappedList", rows: countRows(cappedList), overflow: cappedList.includes("provider-model-overflow-note") });
   state.providerModelViewMode = "auto";
+  const groupedHtml = catalogOf(providerDrawerModels({
+    name: "p",
+    config: { key_groups: Array.from({ length: 5 }, (_, index) => ({
+      id: "g" + index,
+      name: "Group " + (index + 1),
+      key_ids: ["k" + index],
+    })) },
+    capability: { status: "ok", keys: Array.from({ length: 5 }, (_, index) => ({
+      key_id: "k" + index,
+      models: ["a0"],
+    })) },
+    modelItems: discovered(1, "a"),
+  }));
+  const summaryStart = groupedHtml.indexOf('<small class="provider-model-group-count"');
+  const titleStart = groupedHtml.indexOf('title="', summaryStart) + 7;
+  const titleEnd = groupedHtml.indexOf('"', titleStart);
+  const summaryEnd = groupedHtml.indexOf("</small>", titleEnd);
+  results.push({ label: "groupSummary", title: groupedHtml.slice(titleStart, titleEnd), visibleText: groupedHtml.slice(titleEnd, summaryEnd) });
   console.log("RENDER_RESULT " + JSON.stringify(results));
 } catch (error) {
   console.log("RENDER_THREW " + error.constructor.name + ": " + error.message);
@@ -420,6 +438,9 @@ for (const label of ["rowsMode", "chipMode", "staticOnly"]) {
   assert.equal(renderResults[label].isStaticClass, true, `${label}: static fallback entries must be marked`);
 }
 assert.equal(renderResults.empty.count, 0, "a provider without static models must not invent catalog entries");
+assert.equal(renderResults.groupSummary.title, "Group 1 · Group 2 · Group 3 · Group 4 · Group 5");
+assert.match(renderResults.groupSummary.visibleText, /prov\.models\.group_count/);
+assert.doesNotMatch(renderResults.groupSummary.visibleText, /Group [1-5]/);
 assert.equal(renderResults.chipMode.staticBadge, true, "large catalogs must carry the visible static badge");
 assert.equal(renderResults.dedupe.count, 1, "a static model that discovery already returned must not render twice");
 assert.equal(renderResults.dedupe.isStaticClass, true, "a declared static id keeps its static marker on the row discovery returned");

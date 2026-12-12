@@ -62,6 +62,9 @@
 
 * **`PATCH /-/admin/providers/{provider}/models/map`**：更新该供应商的模型重命名映射（`provider_model_map`）。
   * Payload：`{"model": "deepseek-v4-flash-plus", "raw_model": "deepseek/deepseek-v4-flash-0731", "old_model": "deepseek-v4-flash"}`；`old_model` 是改名时被替换的旧键（新增时留空），`model` 留空表示恢复为自动映射。
+  * 按组调用示例为 `{"raw_model":"gemini-4-carbon","aliases_only":true,"revision":7,"group_aliases":[{"group_id":"fast","alias":"gemini-4-carbon-fast"}],"hide_default":false}`。提交数组替换该供应商此上游模型的全部别名，空数组清空，省略保留。同时改默认名时去掉 `aliases_only` 并提交映射字段。`hide_default: true` 需要保留别名。
+  * 同一上游模型每组可设一个唯一调用名，允许 1–128 个字母、数字、下划线、点、斜线或短横线。`/v1/models` 展示有效别名，授权默认名不会自动授权别名。指定别名仅在该组内重试。
+* `PATCH /-/admin/providers/{provider}/key-groups` 保存完整分组。例如 `{"revision":6,"group_mode":"weighted","key_groups":[{"id":"basic","name":"普通组","weight":70,"priority":1,"key_ids":["0123456789"]},{"id":"fast","name":"高速组","weight":30,"priority":2,"key_ids":["abcdef0123"]}]}`。从最新配置取 `revision` 和 `keys[].key_id`。版本过期返回 400。每把密钥归属一个组，`priority` 模式数值高的优先，`weighted` 模式按权重分配，两项均为 1–9999 的整数。清空分组前需移除相关别名。启用分组后，`POST /-/admin/providers/{provider}/keys` 需携带 `group_id`。
   * 响应含可选 `warning`（`last_model_mapping_warning`），两种真实来源：**改名时拒绝级联删除**（旧键当前指向的 raw 与本次提交的 raw 不一致时保留旧键并提示 "refused to remove mapping ..."），以及**覆盖已有映射**（同名键原本指向另一个 raw，提示 "overwrote mapping ..."）。跨供应商同名 canonical 只写日志不阻断（合法用法）。
 * **`PATCH /-/admin/providers/{provider}/models/{model}/variants`**：整表改写该 canonical 的多变体回退列表（`provider_model_variants[provider][model]`）。
   * Payload：`{"variants": [{"model": "xai/grok-4", "priority": 10}, {"model": "xai/grok-4-mini", "priority": 5}]}`；元素也可为裸字符串（priority 记 0）。

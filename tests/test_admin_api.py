@@ -879,6 +879,73 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(models_status, 200)
         self.assertNotIn("alpha-model", [m["id"] for m in models_body["data"]])
 
+    def test_group_aliases_keep_catalog_merged_and_limit_failover(self):
+        keys = ["alpha-one", "alpha-two", "alpha-three"]
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {"models_source": "union", "provider_model_capabilities": {
+                "alpha": {"status": "ok", "models": ["raw"], "canonical_map": {"shared": "raw"}},
+            }},
+            "providers": {
+                "alpha": {"base_url": "https://alpha.example", "keys": keys},
+                "other": {"base_url": "https://alpha.example", "keys": ["another"], "static_models": ["raw"]},
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        kids = [entry["key_id"] for entry in manager.snapshot()["providers"]["alpha"]["keys"]]
+        groups = [dict(id="a", name="普通", key_ids=kids[:1], weight=70, priority=1),
+                  dict(id="b", name="高速", key_ids=kids[1:], weight=30, priority=2)]
+        rows = [dict(group_id="a", alias="shared-basic"), dict(group_id="b", alias="shared-fast")]
+        payload = {"raw_model": "raw", "aliases_only": True, "group_aliases": rows, "revision": 1}
+        headers = {"Content-Type": "application/json", "X-Admin-Key": "admin-secret"}
+        path = "/-/admin/providers/alpha/models/map"
+        with self.runtime_config(manager):
+            group_path = "/-/admin/providers/alpha/key-groups"
+            status, body = self.patch_json(group_path, dict(group_mode="weighted", key_groups=groups, revision=0), headers=headers)
+            self.assertEqual(status, 200, body)
+            status, body = self.patch_json(path, payload, headers=headers)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["config"]["providers"]["alpha"]["group_aliases"], [dict(row, raw_model="raw") for row in rows])
+            self.assertEqual(self.patch_json(path, payload, headers=headers)[0], 400)
+            _, catalog = self.get_json("/v1/models")
+            ids = [entry["id"] for entry in catalog["data"]]
+            self.assertEqual(ids.count("shared"), 1)
+            self.assertIn("shared-fast", ids)
+            status, picker = self.get_json("/-/admin/client-keys/catalog", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertIn("shared-fast", next(group["models"] for group in picker["providers"] if group["name"] == "alpha"))
+            with scoped_client_key(["alpha:shared-fast"]) as client:
+                auth = {"Authorization": "Bearer " + client}
+                status, limited = self.get_json("/v1/models", headers=auth)
+                self.assertEqual([m["id"] for m in limited["data"]], ["shared-fast"])
+                status, _ = self.post_json("/v1/chat/completions", {"model": "shared", "messages": []}, headers=auth)
+                self.assertEqual(status, 403)
+            router = sse2json.ROUTER
+
+            def attempts(model, **kw):
+                return [(a.provider, a.key_index, a.provider_model)
+                        for a in router.iter_attempts(model, False, "test", **kw)]
+            self.assertEqual(attempts("shared-fast"), [("alpha", 1, "raw"), ("alpha", 2, "raw")])
+            self.assertEqual(attempts("shared-fast", allowed_providers={"other"}), [])
+            self.assertEqual(attempts("shared-basic"), [("alpha", 0, "raw")])
+            starts = [attempts("shared", allowed_providers={"alpha"})[0][1] for _ in range(100)]
+            self.assertEqual(starts.count(0), 70)
+            self.assertEqual(starts.count(1), 30)
+            router.set_key_enabled("alpha", 1, False)
+            self.assertEqual(attempts("shared-fast"), [("alpha", 2, "raw")])
+            router.set_key_enabled("alpha", 1, True)
+            for invalid in [dict(raw_model="other"), dict(group_aliases=[dict(group_id="a", alias="shared")])]:
+                self.assertEqual(self.patch_json(path, dict(payload, revision=2, **invalid), headers=headers)[0], 400)
+            self.assertEqual(self.patch_json(group_path, dict(group_mode="priority", key_groups=groups, revision=2), headers=headers)[0], 200)
+            router = sse2json.ROUTER
+            self.assertEqual([i for _, i, _ in attempts("shared", allowed_providers={"alpha"})], [1, 2, 0])
+            self.assertEqual(self.patch_json(path, dict(payload, revision=3, hide_default=True), headers=headers)[0], 200)
+            router = sse2json.ROUTER
+            self.assertNotIn("shared", [m["id"] for m in self.get_json("/v1/models")[1]["data"]])
+            self.assertEqual(attempts("shared", allowed_providers={"alpha"}), [])
+            self.assertEqual(self.patch_json(path, dict(payload, revision=4, group_aliases=[]), headers=headers)[0], 200)
+            self.assertNotIn("shared-fast", [m["id"] for m in self.get_json("/v1/models")[1]["data"]])
+
     def test_admin_provider_model_mapping_renames_auto_model(self):
         cfg = {
             "server": {"admin_key": "admin-secret"},

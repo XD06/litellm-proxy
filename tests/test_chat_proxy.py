@@ -8,7 +8,8 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 import sse2json
-from router import Attempt
+from router import Attempt, UpstreamRouter
+from proxy_utils import key_fingerprint
 
 
 class FakeRouter:
@@ -687,6 +688,41 @@ class ChatProxyTests(unittest.TestCase):
         self.assertEqual([b["id"] for b in sent_messages[0]["content"]], ["call_1", "call_2"])
         self.assertEqual([b["type"] for b in sent_messages[1]["content"]], ["tool_result", "tool_result"])
         self.assertEqual(body["choices"][0]["message"]["content"], "answer")
+
+    def test_group_alias_skips_keys_without_the_requested_model(self):
+        keys = [{"key": "first", "models": ["raw"]}, {"key": "second", "models": ["other"]}]
+        provider = {
+            "base_url": "https://alpha.example", "keys": keys,
+            "key_groups": [{"id": "a", "priority": 1, "key_ids": [key_fingerprint("first")[:10]]},
+                           {"id": "b", "priority": 2, "key_ids": [key_fingerprint("second")[:10]]}],
+            "group_aliases": [{"alias": "shared-fast", "raw_model": "raw", "group_id": "b"}],
+        }
+        cfg = self.config_with()
+        cfg["providers"] = {"alpha": provider}
+        cfg["models"] = {"provider_model_map": {"alpha": {"shared": "raw"}}}
+        router = UpstreamRouter(cfg)
+        self.assertEqual(list(router.iter_attempts("shared-fast", False, "test")), [])
+        self.assertEqual([a.key_index for a in router.iter_attempts("shared", False, "test")], [0])
+
+    def test_key_alias_sends_raw_model_only_to_bound_key(self):
+        cfg = self.config_with(routing={"native_nonstream_mode": "validated"})
+        cfg["providers"] = {"alpha": {
+            "base_url": "https://alpha.example", "keys": ["first", "second"],
+            "key_groups": [{"id": "b", "key_ids": [key_fingerprint("second")[:10]]}],
+            "group_aliases": [{"alias": "shared-fast", "raw_model": "raw", "group_id": "b"}],
+        }}
+        client = RawFakeClient(b'{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}')
+        obs = sse2json.ProxyObservability({"observability": {"recent_requests_limit": 10}})
+        with patch.object(sse2json, "CONFIG", cfg), patch.object(sse2json, "ROUTER", UpstreamRouter(cfg)), patch.object(
+            sse2json, "UPSTREAM_CLIENT", client
+        ), patch.object(sse2json, "OBSERVABILITY", obs):
+            status, body = self.run_server_post("/v1/chat/completions", {
+                "model": "shared-fast", "messages": [{"role": "user", "content": "hello"}],
+            })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["payload"]["model"], "raw")
+        self.assertEqual(client.calls[0]["headers"]["Authorization"], "Bearer second")
 
     def test_chat_native_validated_nonstream_returns_raw_upstream_json(self):
         raw = (

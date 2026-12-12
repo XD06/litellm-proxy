@@ -182,6 +182,16 @@ class UpstreamRouter:
 
     def __init__(self, cfg: Dict[str, Any]):
         self.cfg = cfg
+        self._group_aliases = {}
+        for alias, provider, raw, ids in model_registry.group_aliases(cfg):
+            if alias in self._group_aliases:
+                raise ValueError("ambiguous group alias")
+            self._group_aliases[alias] = (provider, raw, ids)
+        self._groups = {
+            p: {kid: g for g in c["key_groups"] for kid in g["key_ids"]}
+            for p, c in (cfg.get("providers") or {}).items() if c.get("key_groups")
+        }
+        self._group_scores = {}
         self._lock = threading.Lock()
 
         self._rr_model: Dict[str, int] = {}
@@ -372,6 +382,7 @@ class UpstreamRouter:
         scan_no = 0
         max_scans = max_attempts * max(1, prov_count) * 2
         seen_candidates = set()
+        group_orders = {}
         stalled_scans = 0
         compat_profile_str = str(compatibility_profile or "plain")
         snap_ver, unavail_providers, unavail_keys, blocked_compat = self._snapshot_routing_state()
@@ -394,6 +405,7 @@ class UpstreamRouter:
                 routing_trace=routing_trace,
                 unavail_providers=unavail_providers,
                 unavail_keys=unavail_keys,
+                group_orders=group_orders,
             )
             if sel is None:
                 # If the provider still has an available key, every available
@@ -1193,6 +1205,11 @@ class UpstreamRouter:
         cached = self._provider_model_candidates_cache.get(cache_key)
         if cached is not None:
             return cached
+        alias = self._group_aliases.get(canonical_model)
+        if alias:
+            return (alias[1],) if provider == alias[0] else ()
+        if model_registry.default_hidden(self.cfg, provider, canonical_model):
+            return ()
         candidates = tuple(
             model_registry.resolve_provider_model_candidates(
                 self.cfg, provider, canonical_model
@@ -1223,6 +1240,7 @@ class UpstreamRouter:
         if cached is not None:
             return cached
         keys = ((self.cfg.get("providers") or {}).get(provider) or {}).get("keys") or []
+        alias = self._group_aliases.get(canonical_model)
         prepared = tuple(
             (
                 index,
@@ -1233,6 +1251,7 @@ class UpstreamRouter:
                 ) is not False,
             )
             for index, key_entry in enumerate(keys)
+            if not alias or _hash_key_short(key_value(key_entry)) in alias[2]
         )
         if len(self._key_candidate_cache) >= 4096:
             self._key_candidate_cache.clear()
@@ -1737,6 +1756,17 @@ class UpstreamRouter:
         else:
             format_order = allowed
 
+        alias = self._group_aliases.get(canonical_model)
+        if alias:
+            provider, raw, ids = alias
+            pcfg = self.cfg["providers"][provider]
+            caps = ((self.cfg.get("models") or {}).get("provider_model_capabilities") or {}).get(provider) or {}
+            if (not pcfg.get("enabled", True)
+                    or model_registry.provider_model_id_disabled(self.cfg, provider, raw, caps.get("canonical_map"))
+                    or model_registry.provider_model_disabled(self.cfg, provider, canonical_model)):
+                return []
+            count = sum(_hash_key_short(key_value(key)) in ids for key in pcfg.get("keys") or [])
+            return [(provider, fmt) for fmt in self._supported_formats(provider, format_order) for _ in range(count)]
         provider_items = self._select_provider_items(canonical_model)
         provider_select = self._provider_select_mode(canonical_model)
 
@@ -1909,6 +1939,31 @@ class UpstreamRouter:
                 )
         return path
 
+    def _order_group_keys(self, provider, provider_model, candidates, unavailable):
+        membership = self._groups[provider]
+        groups = {}
+        for index, _, fingerprint, supported in candidates:
+            group = membership.get(fingerprint[:10])
+            if group and supported and (provider, index) not in unavailable:
+                groups[group["id"]] = group
+        order = sorted(groups, key=lambda gid: -groups[gid].get("priority", 1))
+        if len(order) > 1 and self.cfg["providers"][provider].get("group_mode") == "weighted":
+            # Smooth weighted round robin, once per request regardless of retries or group size.
+            with self._lock:
+                slot = (provider, provider_model)
+                if slot not in self._group_scores and len(self._group_scores) >= 4096:
+                    self._group_scores.pop(next(iter(self._group_scores)))
+                scores = self._group_scores.setdefault(slot, {})
+                total = 0
+                for gid, group in groups.items():
+                    weight = group.get("weight", 1)
+                    total += weight
+                    scores[gid] = scores.get(gid, 0) + weight
+                order.sort(key=scores.get, reverse=True)
+                scores[order[0]] -= total
+        rank = {gid: i for i, gid in enumerate(order)}
+        return sorted(candidates, key=lambda c: rank.get(membership.get(c[2][:10], {}).get("id"), len(rank)))
+
     def _select_key_from_snapshot(
         self,
         provider: str,
@@ -1920,6 +1975,7 @@ class UpstreamRouter:
         routing_trace: Any = None,
         unavail_providers: Dict[str, int],
         unavail_keys: Dict[Tuple[str, int], Tuple[str, int]],
+        group_orders: dict,
     ) -> Optional[Tuple[int, str, str]]:
         prov_cd = unavail_providers.get(provider)
         if prov_cd is not None and routing_trace is None:
@@ -1959,6 +2015,12 @@ class UpstreamRouter:
                 cooldown_remaining_s=prov_cd,
             )
             return None
+
+        if provider in self._groups and canonical_model not in self._group_aliases:
+            slot = (provider, provider_model)
+            if slot not in group_orders:
+                group_orders[slot] = self._order_group_keys(provider, provider_model, candidates, unavail_keys)
+            candidates = group_orders[slot]
 
         for index, raw_key, fingerprint, supported in candidates:
             candidate_id = (provider, index, provider_model, upstream_format)

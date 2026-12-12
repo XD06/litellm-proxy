@@ -84,6 +84,8 @@ POST /v1/chat/completions 或 /v1/responses 或 /anthropic/v1/messages
 Dashboard / Admin 写入 → `config_manager` 合并 overlay（tombstone = `null` 表示删除基配置条目）→ 下一个请求的 `RuntimeContext` 快照即生效，无需重启。
 
 ### 3.3 模型发现
+**密钥分组与模型别名**。供应商的 `key_groups` 用稳定分组 ID 和密钥指纹绑定，管理端通过 overlay 更新。默认名先按现有策略选择供应商，再对支持该模型且可用的组按优先级或平滑加权轮询调度。权重状态按供应商和上游模型隔离，每个请求复用首次选择的组顺序，组内按密钥配置顺序重试。`group_aliases` 直接限定供应商、上游模型和组，组内耗尽即结束。客户端按原始请求名鉴权，`/v1/models` 聚合有效别名后按权限过滤。`hidden_defaults` 只影响本供应商的默认名称，其他供应商的同名模型仍可用。
+
 provider/keys/format 变更或后台触发 → `model_discovery_queue`（默认 4 工作线程 + `Condition` 即时唤醒）→ `model_registry` 并发按 key 拉取各 provider `/v1/models`（不可达 `(base_url, proxy_url)` 与 401/403 自动短路）并归一为 canonical 模型表；`union` 模式受 `models.refresh_total_timeout_s` 非阻塞截止保护；发现失败时保留 last-known 模型，不静默清空。Google 原生供应商走 `/v1beta/models`，其 `{"models":[...]}` 响应会被归一为通用 `{"data":[...]}` 形态消费（剥 `models/` 前缀、按 `supportedGenerationMethods` 过滤掉不支持 `generateContent` 的模型），鉴权同为 `x-goog-api-key`。聚合供应商的厂商副本（`sail/...`、`runware/...` 同一基础模型）归一为单一 canonical 并记录 1 对多 `variant_map`：任一副本未被禁用 canonical 即对 `/v1/models` 可见，路由按副本顺序故障转移。
 
 ### 3.3.1 后台网络让路（QoS）

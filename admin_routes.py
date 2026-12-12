@@ -1225,7 +1225,7 @@ class AdminRoutesMixin:
                 if isinstance(body, tuple):
                     return self._resp_json(body[0], body[1])
                 try:
-                    CONFIG_MANAGER.add_key(provider, (body or {}).get("key") or "", (body or {}).get("proxy") or "")
+                    CONFIG_MANAGER.add_key(provider, (body or {}).get("key") or "", (body or {}).get("proxy") or "", (body or {}).get("group_id"))
                     _apply_runtime_config(CONFIG_MANAGER.config)
                     _refresh_models_after_config_change(provider, force=True)
                     self._audit_admin_event("key_added", target=f"{provider}/keys", detail={"key": (body or {}).get("key") or "", "proxy": (body or {}).get("proxy") or ""})
@@ -1561,6 +1561,14 @@ class AdminRoutesMixin:
                     }
                 )
 
+            if len(parts) == 3 and parts[0] == "providers" and parts[2] == "key-groups":
+                provider = parts[1]
+                CONFIG_MANAGER.update_key_groups(provider, body.get("key_groups"), body.get("group_mode"), body.get("revision"))
+                _apply_runtime_config(CONFIG_MANAGER.config)
+                model_registry.bump_models_version()
+                self._audit_admin_event("key_groups_updated", target=provider)
+                return self._resp_json({"action": "key_groups_updated", "config": CONFIG_MANAGER.snapshot()})
+
             if len(parts) == 4 and parts[0] == "providers" and parts[2] == "models" and parts[3] == "map":
                 provider = parts[1]
                 model = str((body or {}).get("model") or "").strip()
@@ -1571,6 +1579,10 @@ class AdminRoutesMixin:
                     model=model,
                     raw_model=raw_model,
                     old_model=old_model,
+                    group_aliases=body.get("group_aliases"),
+                    hide_default=body.get("hide_default"),
+                    revision=body.get("revision"),
+                    aliases_only=body.get("aliases_only") is True,
                 )
                 _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()

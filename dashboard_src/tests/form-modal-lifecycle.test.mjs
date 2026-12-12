@@ -128,4 +128,20 @@ assert.match(styles, /\.model-map-test-panel\s*\{/, "the test panel must be styl
 assert.match(styles, /\.model-map-actions-buttons\s*\{[\s\S]*?flex:\s*0 0 auto/, "the footer button group must not shrink or wrap apart");
 assert.match(styles, /\.model-map-kind-strip\.is-secondary/, "the demoted type strip must be styled");
 
+const groupFields = source.match(/  function groupAliasFields\([\s\S]*?\n  }\n/);
+const groupConfig = { key_groups: [
+  { id: "basic", name: "Basic", key_ids: ["a"] },
+  { id: "fast", name: "Fast", key_ids: ["b", "c"] },
+] };
+const renderAliases = new Function("state", "escapeHtml", "groupDot", "t",
+  groupFields[0] + "return groupAliasFields;"
+)({ data: { config: { providers: { demo: groupConfig } } } }, String, String, String);
+const matched = { keyCatalogCount: 3, owners: [{ key_id: "b" }, { key_id: "c" }] };
+const html = renderAliases("demo", "raw", matched);
+assert.doesNotMatch(html, /data-group-alias="basic"/);
+assert.equal((html.match(/data-group-alias=/g) || []).length, 1);
+groupConfig.group_aliases = [{ group_id: "fast", raw_model: "raw", alias: "model-fast" }];
+assert.match(renderAliases("demo", "raw", matched), /value="model-fast"/);
+assert.doesNotMatch(renderAliases("demo", "other", matched), /value="model-fast"/);
+
 console.log("form modal lifecycle tests passed");

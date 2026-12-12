@@ -38,6 +38,17 @@ assert.match(
   /localStorage\.setItem\("proxyConsoleProvidersView", mode\)/,
   "view mode changes must persist to localStorage",
 );
+
+const activityRow = app.slice(app.indexOf("  function providerActivityRow("), app.indexOf("  function capitalize(", app.indexOf("  function providerActivityRow(")));
+const probeRow = app.slice(app.indexOf("  function providerProbeRow("), app.indexOf("  // The card strip visualizes", app.indexOf("  function providerProbeRow(")));
+assert.match(activityRow, /provider-activity-model-icon[\s\S]*modelBrandIconMarkup\(event\.model/);
+assert.doesNotMatch(activityRow, /provider-status-dot/);
+assert.match(probeRow, /provider-probe-model-icon[\s\S]*modelBrandIconMarkup\(model/);
+assert.doesNotMatch(probeRow, /provider-status-dot/);
+assert.match(styles, /\.provider-activity-model-icon\s*\{[^}]*display:\s*flex/);
+assert.match(i18n, /"prov\.models\.group_count":\s*\{\s*en:.+, zh:.+\}/);
+assert.match(app, /data-provider-activity-tip[\s\S]*prov\.overview_probe_tip/);
+assert.match(i18n, /"prov\.overview_probe_tip":\s*\{\s*en:.+, zh:.+\}/);
 assert.match(
   app,
   /localStorage\.getItem\("proxyConsoleProvidersView"\)/,

@@ -653,6 +653,8 @@ def _union_signature(config: Dict[str, Any], *, models_source: str, provider: st
         "provider": provider,
         "providers": providers,
         "configured_model_ids": _configured_model_ids(config, provider or None),
+        "hidden_defaults": {p: c["hidden_defaults"] for p, c in (config.get("providers") or {}).items()
+                            if c.get("hidden_defaults")},
         "provider_model_map": copy_provider_model_maps(config, provider or None),
         "provider_model_disabled": copy_disabled_provider_models(config, provider or None),
     }
@@ -726,6 +728,7 @@ def _configured_model_ids(config: Dict[str, Any], provider: Optional[str] = None
 
     for pname in provider_names:
         pcfg = providers_cfg.get(str(pname or "")) or {}
+        start = len(out)
         static_models = pcfg.get("static_models")
         if isinstance(static_models, list):
             for entry in static_models:
@@ -770,6 +773,10 @@ def _configured_model_ids(config: Dict[str, Any], provider: Optional[str] = None
                 and not provider_model_disabled(config, str(pname or ""), str(mid))
             )
 
+        if pcfg.get("hidden_defaults"):
+            out[start:] = [mid for mid in out[start:] if not default_hidden(config, pname, mid)]
+
+    out.extend(alias for alias, _ in live_group_aliases(config))
     routes = models_cfg.get("routes") or {}
     if isinstance(routes, dict):
         out.extend(str(mid) for mid, route in routes.items() if str(mid or "").strip() and route is not None)
@@ -824,6 +831,7 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                         str(mid)
                         for mid in canonical_map.keys()
                         if str(mid or "").strip()
+                        and not default_hidden(config, provider_name, mid)
                         and canonical_model_visible(config, provider_name, str(mid), canonical_map, variant_map)
                         and not provider_model_auto_hidden_by_manual_map(config, provider_name, str(mid), canonical_map)
                     )
@@ -832,6 +840,7 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                         str(mid)
                         for mid in (entry.get("models") or [])
                         if str(mid or "").strip() and not provider_model_disabled(config, provider_name, str(mid))
+                        and not default_hidden(config, provider_name, mid)
                     )
 
         model_ids.extend(_configured_model_ids(config))
@@ -888,6 +897,7 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                     and not provider_model_auto_hidden_by_manual_map(config, provider, str(mid), canonical_map)
                 )
 
+    model_ids = [mid for mid in model_ids if not default_hidden(config, provider, mid)]
     model_ids.extend(_configured_model_ids(config, provider))
     model_ids = _dedupe(model_ids)
     if not model_ids:
@@ -978,11 +988,39 @@ def models_from_capabilities(config: Dict[str, Any], router=None) -> Dict[str, A
     return rebuild_models_union_snapshot(config, router)
 
 
+def group_aliases(config):
+    for provider, pcfg in (config.get("providers") or {}).items():
+        groups = {g["id"]: set(g["key_ids"]) for g in pcfg.get("key_groups") or []}
+        for row in pcfg.get("group_aliases") or []:
+            yield row["alias"], provider, row["raw_model"], groups.get(row["group_id"], set())
+
+
+def live_group_aliases(config):
+    for alias, provider, raw, ids in group_aliases(config):
+        cfg = config["providers"][provider]
+        caps = ((config.get("models") or {}).get("provider_model_capabilities") or {}).get(provider) or {}
+        if (cfg.get("enabled", True) and not provider_model_id_disabled(config, provider, raw, caps.get("canonical_map"))
+                and not provider_model_disabled(config, provider, alias)
+                and any(key_fingerprint(key)[:10] in ids and
+                        key_supports_provider_model(config, provider, i, alias, raw) is not False
+                        for i, key in enumerate(cfg.get("keys") or []))):
+            yield alias, provider
+
+
+def default_hidden(config, provider, name):
+    hidden = ((config.get("providers") or {}).get(provider) or {}).get("hidden_defaults")
+    if not hidden:
+        return False
+    models = config.get("models") or {}
+    manual = (models.get("provider_model_map") or {}).get(provider) or {}
+    caps = (models.get("provider_model_capabilities") or {}).get(provider) or {}
+    return manual.get(name, (caps.get("canonical_map") or {}).get(name, name)) in hidden
+
+
 def client_key_model_catalog(config: Dict[str, Any], router=None) -> Dict[str, Any]:
     """Provider-grouped catalog for the client-key model-scope picker.
 
-    Every id is a client-facing model id from the same snapshot as GET
-    /v1/models, so each pick is a valid allowlist entry. A provider group holds
+    Each provider group holds
     its discovered canonicals plus configured maps/variants/static models; ids
     owned by no single provider (routes, client_model_map) stay in ``models``
     only and the picker shows them in a separate "other" group.
@@ -993,6 +1031,9 @@ def client_key_model_catalog(config: Dict[str, Any], router=None) -> Dict[str, A
         for item in (payload.get("data") or [])
         if isinstance(item, dict) and str(item.get("id") or "").strip()
     ]
+    aliases = {}
+    for alias, provider in live_group_aliases(config):
+        aliases.setdefault(provider, set()).add(alias)
     visible = set(all_ids)
     models_cfg = config.get("models") or {}
     providers_cfg = config.get("providers") or {}
@@ -1029,7 +1070,7 @@ def client_key_model_catalog(config: Dict[str, Any], router=None) -> Dict[str, A
         providers.append({
             "name": pname,
             "enabled": bool((pcfg or {}).get("enabled", True)),
-            "models": [mid for mid in _dedupe(ids) if mid in visible],
+            "models": [mid for mid in _dedupe(ids) if mid in visible and not default_hidden(config, pname, mid)] + sorted(aliases.get(pname, ())),
         })
     return {"providers": providers, "models": all_ids}
 

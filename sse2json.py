@@ -2806,6 +2806,9 @@ def resolve_model(name, config=None):
         disable_map = DISABLE_MAP
         model_map = MODEL_MAP
     
+    if any(row["alias"] == name for pcfg in (cfg.get("providers") or {}).values()
+           for row in pcfg.get("group_aliases") or []):
+        return name
     if disable_map:
         return name  # Pass through, no mapping
     canonical = model_map.get(name)

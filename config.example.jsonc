@@ -348,6 +348,15 @@
         { "key": "sk-your-key-2", "proxy": "http://127.0.0.1:9000" }
       ],
 
+      // 可选。由控制台密钥分组维护，key_ids 使用管理端快照中的脱敏标识，每把密钥属于一个组。
+      // "group_mode": "weighted", // weighted 按权重，priority 按优先级从高到低
+      // "key_groups": [
+      //   {"id":"basic","name":"普通组","weight":70,"priority":1,"key_ids":["0123456789"]},
+      //   {"id":"fast","name":"高速组","weight":30,"priority":2,"key_ids":["abcdef0123"]}
+      // ],
+      // "group_aliases": [{"raw_model":"gemini-4-carbon","group_id":"fast","alias":"gemini-4-carbon-fast"}],
+      // "hidden_defaults": [], // 只保留分组调用时填写上游模型 ID
+
       // DeepSeek-compatible thinking-mode Chat 上游可能要求历史 assistant 消息带 reasoning_content。
       // 仅对这类 provider 开启，不要把它当作所有 OpenAI-compatible 供应商的默认规则。
       "force_reasoning_content": true,

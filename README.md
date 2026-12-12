@@ -204,6 +204,12 @@ The dashboard is static HTML/CSS/JS served by the proxy:
 
 ---
 
+### Key groups and optional model aliases
+
+In **Providers → Keys → Key groups**, assign each key to a group. Choose priority (highest first) or a traffic split. Weights of 70 and 30 send 70% and 30% of first attempts to the two groups when both can serve the model. Adding a second key to a group does not multiply its share.
+
+The provider catalog keeps one row per model. Under **Models → Edit model mapping**, leave the alias fields blank to keep one client name. Add `gemini-4-carbon-fast` to expose a second name in `/v1/models` that only uses the Fast group. Uncheck **Default name** to keep only the group aliases for this provider. Clients with a model allowlist need explicit access to each alias, for example `alpha:gemini-4-carbon-fast`.
+
 ## 🏗️ Architecture
 
 ### System Overview

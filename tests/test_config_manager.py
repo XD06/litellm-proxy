@@ -51,6 +51,36 @@ class ConfigManagerTests(unittest.TestCase):
             json.dump(base_config(), f)
         return config_path, overlay_path
 
+    def test_alias_and_rename_are_atomic_and_survive_key_reordering(self):
+        _, path = self.temp_paths()
+        base = base_config()
+        base["providers"]["alpha"]["keys"] = ["one", "two", "three"]
+        manager = config_manager.RuntimeConfigManager(base, overlay_path=path)
+        kids = [k["key_id"] for k in manager.snapshot()["providers"]["alpha"]["keys"]]
+        groups = [dict(id="a", name="Basic", key_ids=kids[::2]), dict(id="b", name="Fast", key_ids=kids[1:2])]
+        with self.assertRaises(config_manager.ConfigValidationError):
+            manager.update_key_groups("alpha", groups[:1], "priority", 0)
+        manager.update_key_groups("alpha", groups, "priority", 0)
+
+        def save(group_id):
+            return manager.update_provider_model_mapping(
+                "alpha", model="shared", raw_model="raw", revision=1,
+                group_aliases=[{"alias": "shared-fast", "group_id": group_id}],
+            )
+        with self.assertRaises(config_manager.ConfigValidationError):
+            save("unknown")
+        self.assertNotIn("models", manager.overlay)
+        save("b")
+        manager.delete_key("alpha", 0)
+        restored = config_manager.RuntimeConfigManager(base, overlay_path=path)
+        self.assertEqual(restored.config["models"]["provider_model_map"]["alpha"]["shared"], "raw")
+        self.assertEqual(restored.snapshot()["providers"]["alpha"]["key_groups"][1]["key_ids"], kids[1:2])
+        restored.delete_key("alpha", 0)
+        restored.add_key("alpha", "four", group_id="b")
+        view = restored.snapshot()["providers"]["alpha"]
+        self.assertEqual(view["key_groups"][1]["key_ids"], [view["keys"][-1]["key_id"]])
+        self.assertEqual(view["group_aliases"][0]["group_id"], "b")
+
     def test_snapshot_revision_increases_after_committed_mutation(self):
         _config_path, overlay_path = self.temp_paths()
         manager = config_manager.RuntimeConfigManager(base_config(), overlay_path=overlay_path)
