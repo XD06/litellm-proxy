@@ -1860,7 +1860,7 @@ import {
     try {
       const coreEntries = [
         ["metrics", apiGet("/-/admin/metrics")],
-        ["providerActivity", apiGet(`/-/admin/provider-activity?limit=60&include_events=${requestedView === "providers" ? "1" : "0"}`)],
+        ["providerActivity", apiGet(`/-/admin/provider-activity?limit=60&include_events=${requestedView === "providers" ? "1" : "0"}`, { cache: true })],
         ["healthScores", apiGet("/-/admin/health/scores")],
         ["routerSnapshot", apiGet("/-/admin/router/snapshot")],
       ];
@@ -2018,18 +2018,18 @@ import {
       const providerActivityPath = `/-/admin/provider-activity?limit=60&include_events=${view === "providers" ? "1" : "0"}`;
       const fetches = {
         metrics: apiGet("/-/admin/metrics"),
-        providerActivity: apiGet(providerActivityPath),
+        providerActivity: apiGet(providerActivityPath, { cache: true }),
         healthScores: apiGet("/-/admin/health/scores"),
       };
       if (needStaticAdminData) {
         fetches.status = apiGet("/-/admin/status");
-        fetches.models = apiGet("/-/admin/models/capabilities");
-        fetches.routing = apiGet("/-/admin/routing");
-        fetches.config = apiGet("/-/admin/config");
-        fetches.overlay = apiGet("/-/admin/config/overlay");
-        fetches.audit = apiGet("/-/admin/audit?limit=12");
+        fetches.models = apiGet("/-/admin/models/capabilities", { cache: true });
+        fetches.routing = apiGet("/-/admin/routing", { cache: true });
+        fetches.config = apiGet("/-/admin/config", { cache: true });
+        fetches.overlay = apiGet("/-/admin/config/overlay", { cache: true });
+        fetches.audit = apiGet("/-/admin/audit?limit=12", { cache: true });
         fetches.conversionDiagnostics = apiGet("/-/admin/conversion-diagnostics");
-        fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20");
+        fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
       }
       if (needRecentRing) fetches.metricsFull = apiGet("/-/admin/metrics/full");
       if (needTimeseries) fetches.timeseries = apiGet(timeseriesPath());
@@ -2081,7 +2081,7 @@ import {
         // needStaticAdminData, so skip the extra fetch.
         if (!isFirstSync && !result.models) {
           try {
-            const caps = await apiGet("/-/admin/models/capabilities");
+            const caps = await apiGet("/-/admin/models/capabilities", { cache: true });
             if (acceptModelCapabilities(caps)) {
               state.data.version = Number(state.data.version || 0) + 1;
             }
@@ -2180,14 +2180,14 @@ import {
       .map((cap) => cap.status);
     if (statuses.includes("pending")) return 3000;
     if (statuses.includes("stale")) return 8000;
-    if (statuses.includes("error")) return 30000;
+    if (statuses.includes("error")) return 120000;
     return 0;
   }
 
   async function refreshCapabilitiesOnly() {
     if (!state.adminKey || document.hidden) return false;
     try {
-      const caps = await apiGet("/-/admin/models/capabilities");
+      const caps = await apiGet("/-/admin/models/capabilities", { cache: true });
       const changed = acceptModelCapabilities(caps);
       if (changed && state.view === "providers") {
         state.forceModelCapsRender = true;
@@ -13160,7 +13160,12 @@ import {
         if (state.providerDrawerName) renderProviderDrawer({ force: true });
       }
       setNotice(t("notice.saved"), "ok", { key: "mutation:config" });
-      scheduleBackgroundRefresh({ quiet: true, preserveNotice: true, staticData: true });
+      scheduleBackgroundRefresh({
+        quiet: true,
+        preserveNotice: true,
+        staticData: true,
+        staticDomains: result?.config !== undefined ? POST_CONFIG_MUTATION_DOMAINS : null,
+      });
       return true;
     } catch (err) {
       if (mutation) {
@@ -16130,15 +16135,37 @@ return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g
     return null;
   }
 
+  const PG_MODEL_DROPDOWN_LIMIT = 120;
+
   async function pgLoadModels() {
-    // Always fetch fresh models to ensure latest data
+    if (pg.modelsLoading) return;
+    pg.modelsLoading = true;
+    const dropdown = el("pgModelDropdown");
+    if (dropdown && !dropdown.hidden && !pg.models.length) {
+      dropdown.innerHTML = `<div class="pg-model-empty">${escapeHtml(t("common.loading"))}</div>`;
+    }
     try {
-      const data = await apiGet("/v1/models");
-      const models = (data?.data || data?.models || []).map((m) => m.id || m);
-      pg.models = models.sort();
+      const data = await apiGet("/v1/models", { timeoutMs: 15000 });
+      const models = (data?.data || data?.models || []).map((m) => m.id || m).filter(Boolean);
+      if (models.length) {
+        pg.models = Array.from(new Set(models)).sort();
+      } else {
+        const fallback = state.data?.models?.union_model_ids || [];
+        if (fallback.length) pg.models = Array.from(new Set(fallback)).sort();
+      }
       pgPopulateModelSelect();
+      if (dropdown && !dropdown.hidden) pgShowModelDropdown();
     } catch (err) {
-      pgStatus(t("pg.load_failed", { error: err.message }));
+      const fallback = state.data?.models?.union_model_ids || [];
+      if (!pg.models.length && fallback.length) {
+        pg.models = Array.from(new Set(fallback)).sort();
+        pgPopulateModelSelect();
+        if (dropdown && !dropdown.hidden) pgShowModelDropdown();
+      } else {
+        pgStatus(t("pg.load_failed", { error: err.message }));
+      }
+    } finally {
+      pg.modelsLoading = false;
     }
   }
 
@@ -16163,12 +16190,23 @@ return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g
     const dropdown = el("pgModelDropdown");
     const searchInput = el("pgModelSearch");
     if (!dropdown || !searchInput) return;
+    if (!pg.models.length && !pg.modelsLoading && state.adminKey) {
+      pgLoadModels();
+    }
     const filtered = pgFilterModels(searchInput.value);
     if (!filtered.length) {
-      dropdown.innerHTML = '<div class="pg-model-empty">No models found</div>';
+      dropdown.innerHTML = pg.modelsLoading
+        ? `<div class="pg-model-empty">${escapeHtml(t("common.loading"))}</div>`
+        : '<div class="pg-model-empty">No models found</div>';
     } else {
       const current = el("pgModel").value;
-      dropdown.innerHTML = filtered.map((id) => `<div class="pg-model-option${id === current ? " selected" : ""}" data-model="${pgEsc(id)}">${pgEsc(id)}</div>`).join("");
+      const visible = filtered.length > PG_MODEL_DROPDOWN_LIMIT
+        ? filtered.slice(0, PG_MODEL_DROPDOWN_LIMIT)
+        : filtered;
+      const moreHtml = filtered.length > PG_MODEL_DROPDOWN_LIMIT
+        ? `<div class="pg-model-empty">${escapeHtml(`${visible.length} / ${filtered.length}`)}</div>`
+        : "";
+      dropdown.innerHTML = visible.map((id) => `<div class="pg-model-option${id === current ? " selected" : ""}" data-model="${pgEsc(id)}">${pgEsc(id)}</div>`).join("") + moreHtml;
     }
     dropdown.hidden = false;
   }

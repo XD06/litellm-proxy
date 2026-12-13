@@ -654,6 +654,101 @@ class DashboardHttpCacheAndCompressionTests(unittest.TestCase):
         self.assertEqual(h3.sent_headers.get("Vary"), "Accept-Encoding")
         self.assertEqual(json.loads(gzip.decompress(h3.wfile.getvalue())), large_payload)
 
+    def test_resp_json_cached_skips_producer_on_hit_and_304(self):
+        class _FakeHandler:
+            def __init__(self, req_headers=None):
+                self.headers = req_headers or {}
+                self.status = None
+                self.sent_headers = {}
+                self.wfile = io.BytesIO()
+
+            def send_response(self, status):
+                self.status = status
+
+            def send_header(self, k, v):
+                self.sent_headers[k] = v
+
+            def end_headers(self):
+                pass
+
+        calls = 0
+        payload = {"items": ["x" * 256 for _ in range(16)]}
+
+        def _produce():
+            nonlocal calls
+            calls += 1
+            return payload
+
+        key = ("test_cached_resp", time.monotonic_ns())
+        h1 = _FakeHandler({"Accept-Encoding": "gzip"})
+        sse2json.Handler._resp_json_cached(h1, key, _produce, etag=True)
+        self.assertEqual(calls, 1)
+        self.assertEqual(h1.status, 200)
+        self.assertEqual(h1.sent_headers.get("Content-Encoding"), "gzip")
+        etag = h1.sent_headers.get("ETag")
+        self.assertTrue(etag)
+
+        # Second request with If-None-Match hits cache and never invokes producer
+        h2 = _FakeHandler({"If-None-Match": etag, "Accept-Encoding": "gzip"})
+        sse2json.Handler._resp_json_cached(h2, key, _produce, etag=True)
+        self.assertEqual(calls, 1)
+        self.assertEqual(h2.status, 304)
+        self.assertEqual(h2.wfile.getvalue(), b"")
+
+        # Third request without ETag reuses pre-gzipped bytes without calling producer
+        h3 = _FakeHandler({"Accept-Encoding": "gzip"})
+        sse2json.Handler._resp_json_cached(h3, key, _produce, etag=True)
+        self.assertEqual(calls, 1)
+        self.assertEqual(h3.status, 200)
+        self.assertEqual(json.loads(gzip.decompress(h3.wfile.getvalue())), payload)
+
+    def test_models_from_capabilities_singleflight_coalesces_concurrent_rebuilds(self):
+        import model_registry
+
+        cfg = {
+            "providers": {
+                "p1": {"base_url": "https://p1.test", "keys": ["sk-1"], "enabled": True},
+            },
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {
+                    "p1": {
+                        "status": "ok",
+                        "fetched_at": 1,
+                        "models": ["m1", "m2"],
+                        "canonical_map": {"m1": "m1", "m2": "m2"},
+                        "variant_map": {},
+                    }
+                },
+            },
+            "routing": {},
+        }
+        model_registry.clear_cache()
+        model_registry._union_dirty = True
+        rebuild_calls = 0
+        orig_rebuild = model_registry.rebuild_models_union_snapshot
+
+        def _slow_rebuild(*args, **kwargs):
+            nonlocal rebuild_calls
+            rebuild_calls += 1
+            time.sleep(0.05)
+            return orig_rebuild(*args, **kwargs)
+
+        results = []
+        with patch.object(model_registry, "rebuild_models_union_snapshot", side_effect=_slow_rebuild):
+            threads = [
+                threading.Thread(target=lambda: results.append(model_registry.models_from_capabilities(cfg)))
+                for _ in range(4)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        self.assertEqual(len(results), 4)
+        self.assertEqual(rebuild_calls, 1)
+        self.assertEqual({m["id"] for m in results[0]["data"]}, {"m1", "m2"})
+
 
 class StopScriptTests(unittest.TestCase):
     def _load_stop_module(self):

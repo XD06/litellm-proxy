@@ -128,6 +128,7 @@ class ProxyObservability:
             self._failure_summary_cache = None  # Invalidate after restore
             self._counters_version += 1
             self._counters_cache = None
+            self._durable_probe_cache = None
             self._rebuild_o1_caches_locked()
             self._invalidate_provider_activity_locked()
 
@@ -206,6 +207,7 @@ class ProxyObservability:
             self._last_request_finished_at = last_request_finished_at
             self._counters_version += 1
             self._counters_cache = None
+            self._durable_probe_cache = None
             self._rebuild_o1_caches_locked()
             self._invalidate_provider_activity_locked()
 
@@ -221,6 +223,7 @@ class ProxyObservability:
             self._failure_summary_cache = None
             self._counters_version += 1
             self._counters_cache = None
+            self._durable_probe_cache = None
             self._init_o1_caches_locked()
             self._invalidate_provider_activity_locked()
 
@@ -1264,8 +1267,19 @@ class ProxyObservability:
             durable_counts = None
             durable_latest = None
             if history is not None:
-                durable_counts = history.probe_event_counts(cutoff)
-                durable_latest = history.latest_probe_events(cutoff)
+                # Cache durable SQLite probe summaries per (probe_version, 60s bucket)
+                # so normal LLM request completions do not re-scan tens of thousands
+                # of probe_events rows when no new probe has been recorded.
+                durable_key = (probe_version, cutoff // 60)
+                with self._lock:
+                    cached_durable = getattr(self, "_durable_probe_cache", None)
+                if cached_durable is not None and cached_durable[0] == durable_key:
+                    durable_counts, durable_latest = cached_durable[1], cached_durable[2]
+                else:
+                    durable_counts = history.probe_event_counts(cutoff)
+                    durable_latest = history.latest_probe_events(cutoff)
+                    with self._lock:
+                        self._durable_probe_cache = (durable_key, durable_counts, durable_latest)
             self._merge_health_probe_summary(
                 summary, probe_events, limit,
                 include_events=include_events,

@@ -320,13 +320,24 @@ class AdminRoutesMixin:
             # provider-activity/{name} instead of on every 5s poll.
             params = self._query_params()
             include_events = str(params.get("include_events", "")).lower() in ("1", "true", "yes")
-            return self._resp_json(
-                {
+            limit = int(params.get("limit", 60) or 60)
+            act_key = (
+                "admin_provider_activity",
+                id(OBSERVABILITY),
+                getattr(OBSERVABILITY, "_provider_activity_version", 0),
+                getattr(OBSERVABILITY, "_probe_version", 0),
+                limit,
+                include_events,
+            )
+            return self._resp_json_cached(
+                act_key,
+                lambda: {
                     "providers": OBSERVABILITY.provider_activity_summary(
-                        limit=int(params.get("limit", 60) or 60),
+                        limit=limit,
                         include_events=include_events,
                     )
-                }
+                },
+                etag=True,
             )
         if endpoint.startswith("provider-activity/"):
             # Single-provider recent activity with the full event list, for the
@@ -356,13 +367,37 @@ class AdminRoutesMixin:
                 etag=True,
             )
         if endpoint == "models/capabilities":
-            return self._resp_json(_model_capabilities_snapshot(), etag=True)
+            caps_map = (CONFIG.get("models") or {}).get("provider_model_capabilities") or {}
+            key_caps_map = (CONFIG.get("models") or {}).get("provider_key_model_capabilities") or {}
+            caps_key = (
+                "admin_models_caps",
+                id(CONFIG),
+                model_registry.models_version(),
+                model_registry.get_config_version(),
+                tuple((str(k), id(v)) for k, v in caps_map.items()) if isinstance(caps_map, dict) else (),
+                tuple((str(k), id(v)) for k, v in key_caps_map.items()) if isinstance(key_caps_map, dict) else (),
+            )
+            return self._resp_json_cached(caps_key, _model_capabilities_snapshot, etag=True)
         if endpoint == "models/discovery-status":
             return self._resp_json(sse._discovery_status())
         if endpoint == "config":
-            return self._resp_json(CONFIG_MANAGER.snapshot(), etag=True)
+            cfg_key = (
+                "admin_config",
+                id(CONFIG_MANAGER),
+                id(CONFIG_MANAGER.config),
+                getattr(CONFIG_MANAGER, "_revision", 0),
+                getattr(CONFIG_MANAGER, "_revision_epoch_ms", 0),
+            )
+            return self._resp_json_cached(cfg_key, CONFIG_MANAGER.snapshot, etag=True)
         if endpoint == "config/overlay":
-            return self._resp_json(CONFIG_MANAGER.overlay_snapshot(), etag=True)
+            ov_key = (
+                "admin_overlay",
+                id(CONFIG_MANAGER),
+                id(CONFIG_MANAGER.overlay),
+                getattr(CONFIG_MANAGER, "_revision", 0),
+                getattr(CONFIG_MANAGER, "_revision_epoch_ms", 0),
+            )
+            return self._resp_json_cached(ov_key, CONFIG_MANAGER.overlay_snapshot, etag=True)
         if endpoint == "audit":
             params = self._query_params()
             return self._resp_json(AUDIT.list(limit=params.get("limit", 50)), etag=True)
@@ -989,7 +1024,7 @@ class AdminRoutesMixin:
             try:
                 model = str((body or {}).get("model") or "").strip()
                 CONFIG_MANAGER.delete_model_route(model)
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("model_route_deleted", target=model, detail={"model": model})
                 return self._resp_json({"action": "model_route_deleted", "model": model, "config": CONFIG_MANAGER.snapshot()})
             except ConfigValidationError as e:
@@ -1009,7 +1044,7 @@ class AdminRoutesMixin:
             try:
                 model = str((body or {}).get("model") or "").strip()
                 CONFIG_MANAGER.delete_model_pricing_override(model)
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 # Historical rows priced by the removed override must follow
                 # the new best-known price instead of keeping it forever.
                 recalc = OBSERVABILITY.recalculate_model_costs(OBSERVABILITY.model_keys_matching(model))
@@ -1044,7 +1079,7 @@ class AdminRoutesMixin:
         if parts == ["config", "reload"]:
             try:
                 CONFIG_MANAGER.reload(load_base_config(apply_env=False))
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("config_reloaded", target="config")
                 return self._resp_json({"action": "config_reloaded", "config": CONFIG_MANAGER.snapshot()})
             except ConfigValidationError as e:
@@ -1057,7 +1092,7 @@ class AdminRoutesMixin:
                 return self._resp_json(body[0], body[1])
             try:
                 CONFIG_MANAGER.update_health_monitor(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("health_monitor_updated", target="health_monitor", detail=body or {})
                 return self._resp_json({"action": "health_monitor_updated", "config": CONFIG_MANAGER.snapshot()})
             except ConfigValidationError as e:
@@ -1094,7 +1129,7 @@ class AdminRoutesMixin:
                 self._audit_admin_event("config_overlay_clear_failed", target="config/overlay", status="failed", error="confirmation required")
                 return self._resp_json({"error": {"message": "confirm must be clear_runtime_overlay"}}, 400)
             result = CONFIG_MANAGER.clear_overlay()
-            _apply_runtime_config(CONFIG_MANAGER.config)
+            _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
             self._audit_admin_event("config_overlay_cleared", target="config/overlay", detail={"backup_path": result.get("backup_path") or ""})
             return self._resp_json(
                 {
@@ -1107,7 +1142,7 @@ class AdminRoutesMixin:
         if parts == ["config", "overlay", "compact"]:
             try:
                 result = CONFIG_MANAGER.compact_overlay()
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("config_overlay_compacted", target="config/overlay")
                 return self._resp_json(
                     {
@@ -1154,9 +1189,8 @@ class AdminRoutesMixin:
                         raw_model=raw_model,
                         old_model="",
                     )
-                model_registry.clear_cache()
-                model_registry.rebuild_models_union_snapshot(CONFIG_MANAGER.config, ROUTER)
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event(
                     "model_mapping_auto_inferred",
                     target=model,
@@ -1189,7 +1223,7 @@ class AdminRoutesMixin:
                 provider = str((body or {}).get("name") or "").strip()
                 provider_cfg = {k: v for k, v in (body or {}).items() if k != "name"}
                 CONFIG_MANAGER.add_provider(provider, provider_cfg)
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 _refresh_models_after_config_change(provider, force=True)
                 self._audit_admin_event("provider_added", target=provider, detail=provider_cfg)
                 return self._resp_json({"action": "provider_added", "provider": provider, "config": CONFIG_MANAGER.snapshot()})
@@ -1226,7 +1260,7 @@ class AdminRoutesMixin:
                     return self._resp_json(body[0], body[1])
                 try:
                     CONFIG_MANAGER.add_key(provider, (body or {}).get("key") or "", (body or {}).get("proxy") or "", (body or {}).get("group_id"))
-                    _apply_runtime_config(CONFIG_MANAGER.config)
+                    _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                     _refresh_models_after_config_change(provider, force=True)
                     self._audit_admin_event("key_added", target=f"{provider}/keys", detail={"key": (body or {}).get("key") or "", "proxy": (body or {}).get("proxy") or ""})
                     return self._resp_json({"action": "key_added", "provider": provider, "config": CONFIG_MANAGER.snapshot()})
@@ -1249,7 +1283,7 @@ class AdminRoutesMixin:
                     return self._resp_json({"error": {"message": "confirm must be delete_provider"}}, 400)
                 try:
                     CONFIG_MANAGER.delete_provider(provider)
-                    _apply_runtime_config(CONFIG_MANAGER.config)
+                    _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                     _refresh_models_after_config_change()
                     self._audit_admin_event("provider_deleted", target=provider)
                     return self._resp_json({"action": "provider_deleted", "provider": provider, "config": CONFIG_MANAGER.snapshot()})
@@ -1343,7 +1377,7 @@ class AdminRoutesMixin:
                         return self._resp_json({"error": {"message": "confirm must be delete_key"}}, 400)
                     try:
                         CONFIG_MANAGER.delete_key(provider, key_index)
-                        _apply_runtime_config(CONFIG_MANAGER.config)
+                        _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                         _refresh_models_after_config_change(provider, force=True)
                         self._audit_admin_event("key_deleted", target=f"{provider}/keys/{key_index}")
                         return self._resp_json(
@@ -1461,33 +1495,33 @@ class AdminRoutesMixin:
 
             if parts == ["routing"]:
                 CONFIG_MANAGER.update_routing(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("routing_updated", target="routing", detail=body or {})
                 return self._resp_json({"action": "routing_updated", "config": CONFIG_MANAGER.snapshot()})
 
             if parts == ["retry"]:
                 CONFIG_MANAGER.update_retry(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("retry_updated", target="retry", detail=body or {})
                 return self._resp_json({"action": "retry_updated", "config": CONFIG_MANAGER.snapshot()})
 
             if parts == ["retry", "failure-policies"]:
                 CONFIG_MANAGER.update_failure_policy(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 error_type = str((body or {}).get("error_type") or "").strip()
                 self._audit_admin_event("failure_policy_updated", target=error_type, detail=body or {})
                 return self._resp_json({"action": "failure_policy_updated", "error_type": error_type, "config": CONFIG_MANAGER.snapshot()})
 
             if parts == ["models", "routes"]:
                 CONFIG_MANAGER.update_model_route(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 model = str((body or {}).get("model") or "").strip()
                 self._audit_admin_event("model_route_updated", target=model, detail=body or {})
                 return self._resp_json({"action": "model_route_updated", "model": model, "config": CONFIG_MANAGER.snapshot()})
 
             if parts == ["models", "pricing"]:
                 CONFIG_MANAGER.update_model_pricing_override(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 model = str((body or {}).get("model") or "").strip()
                 # Reprice history for every provider model this override now
                 # covers (previously pending/unpriced rows included).
@@ -1508,13 +1542,8 @@ class AdminRoutesMixin:
                     model=model,
                     variants=variants,
                 )
-                _apply_runtime_config(CONFIG_MANAGER.config)
-                # Bump the models version so the next /v1/models request
-                # lazily rebuilds the union snapshot with the variant change.
-                # We don't rebuild inline because _apply_runtime_config already
-                # rebuilds with new_config, and a second rebuild with the final
-                # CONFIG can race with the snapshot just stored.
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event(
                     "provider_model_variants_updated",
                     target=f"{provider}/models/{model}",
@@ -1534,8 +1563,8 @@ class AdminRoutesMixin:
                 provider = parts[1]
                 models = (body or {}).get("models") or {}
                 CONFIG_MANAGER.update_provider_models_disabled(provider, models)
-                _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("provider_models_disabled_updated", target=f"{provider}/models", detail={"models": models})
                 return self._resp_json({"action": "provider_models_disabled_updated", "provider": provider, "config": CONFIG_MANAGER.snapshot()})
 
@@ -1544,8 +1573,8 @@ class AdminRoutesMixin:
                 model = parts[3]
                 disabled = bool((body or {}).get("disabled"))
                 CONFIG_MANAGER.update_provider_model_disabled(provider, model, disabled)
-                _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event(
                     "provider_model_disabled_updated",
                     target=f"{provider}/models/{model}",
@@ -1570,8 +1599,8 @@ class AdminRoutesMixin:
                     body.get("revision"),
                     hide_all_defaults=body.get("hide_all_defaults"),
                 )
-                _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("key_groups_updated", target=provider)
                 return self._resp_json({"action": "key_groups_updated", "config": CONFIG_MANAGER.snapshot()})
 
@@ -1583,8 +1612,8 @@ class AdminRoutesMixin:
                     group_static_models=body.get("group_static_models"),
                     revision=body.get("revision"),
                 )
-                _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("provider_static_models_updated", target=provider)
                 return self._resp_json(
                     {
@@ -1610,8 +1639,8 @@ class AdminRoutesMixin:
                     revision=body.get("revision"),
                     aliases_only=body.get("aliases_only") is True,
                 )
-                _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 mapping_warning = str(getattr(CONFIG_MANAGER, "last_model_mapping_warning", "") or "")
                 self._audit_admin_event(
                     "provider_model_mapping_updated",
@@ -1637,7 +1666,7 @@ class AdminRoutesMixin:
 
             if parts == ["proxy"]:
                 CONFIG_MANAGER.update_global_proxy(body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("global_proxy_updated", target="proxy", detail=body or {})
                 return self._resp_json({"action": "global_proxy_updated", "config": CONFIG_MANAGER.snapshot()})
 
@@ -1650,7 +1679,7 @@ class AdminRoutesMixin:
                     CONFIG_MANAGER.update_admin_key((body or {}).get("admin_key"))
                 except ConfigValidationError as e:
                     return self._resp_json({"error": {"message": str(e)}}, 400)
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 self._audit_admin_event("admin_key_updated", target="server/admin_key", detail={})
                 return self._resp_json({"action": "admin_key_updated", "config": CONFIG_MANAGER.snapshot()})
 
@@ -1683,7 +1712,7 @@ class AdminRoutesMixin:
                 provider = parts[1]
                 before_discovery = sse._provider_model_refresh_signature(CONFIG, provider)
                 CONFIG_MANAGER.update_provider(provider, body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 after_discovery = sse._provider_model_refresh_signature(sse.CONFIG, provider)
                 _refresh_models_after_config_change(
                     provider,
@@ -1700,7 +1729,7 @@ class AdminRoutesMixin:
                     return self._resp_json({"error": {"message": f"invalid key index: {parts[3]}"}}, 400)
                 before_discovery = sse._provider_model_refresh_signature(CONFIG, provider)
                 CONFIG_MANAGER.update_key(provider, key_index, body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 after_discovery = sse._provider_model_refresh_signature(sse.CONFIG, provider)
                 _refresh_models_after_config_change(
                     provider,
@@ -1720,7 +1749,7 @@ class AdminRoutesMixin:
                 provider = parts[1]
                 fmt = parts[3]
                 CONFIG_MANAGER.update_format(provider, fmt, body or {})
-                _apply_runtime_config(CONFIG_MANAGER.config)
+                _apply_runtime_config(CONFIG_MANAGER.config, defer_state_save=True)
                 _refresh_models_after_config_change(provider, force=False)
                 self._audit_admin_event("format_updated", target=f"{provider}/formats/{fmt}", detail=body or {})
                 return self._resp_json(

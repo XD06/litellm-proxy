@@ -9,7 +9,7 @@ if __name__ == "__main__":
              true SSE streaming (chunk-by-chunk),
              tool call support with memory,
              count_tokens handler for Claude Code compatibility"""
-import copy, gzip, json, os, uuid, datetime, socket, select, concurrent.futures, time, re, threading, hmac, queue, errno, random
+import copy, gzip, hashlib, json, os, uuid, datetime, socket, select, concurrent.futures, time, re, threading, hmac, queue, errno, random
 import dataclasses
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -155,6 +155,10 @@ _ROUTER_STATE_INTERVAL_S = 60  # Save router state every 60 seconds.
 _ROUTER_STATE_SAVE_LOCK = threading.Lock()
 _ROUTER_STATE_SAVE_TIMER = None
 _ROUTER_STATE_SAVE_TIMER_LOCK = threading.Lock()
+_ROUTER_STATE_LAST_SAVED_KEY = None
+_RUNTIME_CONFIG_APPLY_LOCK = threading.RLock()
+_JSON_RESPONSE_CACHE: Dict[Any, tuple] = {}
+_JSON_RESPONSE_CACHE_LOCK = threading.Lock()
 _PATROL_LAST_PROBE_OUTCOME = threading.local()
 _PATROL_SCHEDULE_LOCK = threading.Lock()
 _DASHBOARD_ASSET_CACHE: Dict[str, tuple] = {}
@@ -377,13 +381,16 @@ def _restore_models_union_snapshot(snapshot: dict) -> None:
     models_cfg["models_union_snapshot"] = copy.deepcopy(snapshot)
 
 
-def _save_router_state() -> None:
+def _save_router_state(*, if_changed: bool = False) -> None:
     """Persist router runtime state and discovered model capabilities atomically.
 
     Uses _request_runtime() to capture a consistent (config, router) snapshot
     so that a concurrent _apply_runtime_config() hot-swap cannot produce a
     torn state file (old config capabilities + new router state or vice
-    versa)."""
+    versa). When ``if_changed=True`` (periodic autosave), skips the 1+ MB
+    serialization and disk write if neither router state nor capabilities
+    changed since the last save."""
+    global _ROUTER_STATE_LAST_SAVED_KEY
     with _ROUTER_STATE_SAVE_TIMER_LOCK:
         global _ROUTER_STATE_SAVE_TIMER
         if _ROUTER_STATE_SAVE_TIMER is not None:
@@ -395,9 +402,18 @@ def _save_router_state() -> None:
     try:
         rt = _request_runtime()
         with _ROUTER_STATE_SAVE_LOCK:
+            router_dump = rt.router.dump_state()
+            change_key = (
+                model_registry.models_version(),
+                model_registry.get_config_version(),
+                id(rt.config),
+                json.dumps(router_dump, sort_keys=True, separators=(",", ":")),
+            )
+            if if_changed and _ROUTER_STATE_LAST_SAVED_KEY == change_key:
+                return
             state = {
                 "saved_at": time.time(),
-                "router": rt.router.dump_state(),
+                "router": router_dump,
                 "model_capabilities": _safe_model_capabilities_for_state(rt.config),
                 "key_model_capabilities": _safe_key_model_capabilities_for_state(rt.config),
                 "union_model_ids": sorted(model_registry.union_model_ids()),
@@ -422,6 +438,7 @@ def _save_router_state() -> None:
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+            _ROUTER_STATE_LAST_SAVED_KEY = change_key
     except Exception as e:
         print(f"[proxy] router state save failed: {e}", flush=True)
 
@@ -507,7 +524,7 @@ def _start_state_autosave() -> None:
     def _loop():
         while True:
             time.sleep(_ROUTER_STATE_INTERVAL_S)
-            _save_router_state()
+            _save_router_state(if_changed=True)
             _trim_allocator()
     t = threading.Thread(target=_loop, name="router-state-saver", daemon=True)
     t.start()
@@ -2583,121 +2600,129 @@ def _refresh_model_mapping_globals() -> None:
     MODEL_MAP = (CONFIG.get("models") or {}).get("client_model_map") or {}
 
 
-def _apply_runtime_config(new_config: dict, *, persist_state: bool = True) -> None:
+def _apply_runtime_config(
+    new_config: dict,
+    *,
+    persist_state: bool = True,
+    defer_state_save: bool = False,
+) -> None:
     global CONFIG, ROUTER, UPSTREAM_CLIENT, OBSERVABILITY, AUDIT, CONVERSION_DIAGNOSTICS, RUNTIME
-    old_router = ROUTER
-    old_obs = OBSERVABILITY
-    old_audit = AUDIT
-    old_upstream_client = UPSTREAM_CLIENT
-    old_conversion_diagnostics = CONVERSION_DIAGNOSTICS
-    old_caps = dict(((CONFIG.get("models") or {}).get("provider_model_capabilities") or {})) if CONFIG else {}
-    old_key_caps = dict(((CONFIG.get("models") or {}).get("provider_key_model_capabilities") or {})) if CONFIG else {}
-    new_config = apply_env_overlays(new_config)
-    # Preserve provider model capabilities across runtime config reloads.
-    # Without this, key probes can lose discovered model choices after edits.
-    if old_caps:
-        providers_cfg = new_config.get("providers") or {}
-        models_cfg = new_config.setdefault("models", {})
-        caps = models_cfg.setdefault("provider_model_capabilities", {})
-        for prov, entry in list(old_caps.items()):
-            if prov in providers_cfg:
-                # Discovered capabilities are runtime state, not editable
-                # configuration.  A legacy runtime_config overlay may still
-                # contain an older snapshot; always keep the live snapshot
-                # across config hot-swaps so a provider/key/priority edit
-                # cannot make the model catalog move backwards.
-                caps[prov] = copy.deepcopy(entry)
-    if old_key_caps:
-        providers_cfg = new_config.get("providers") or {}
-        models_cfg = new_config.setdefault("models", {})
-        key_caps = models_cfg.setdefault("provider_key_model_capabilities", {})
-        for prov, entries in list(old_key_caps.items()):
-            if prov not in providers_cfg or not isinstance(entries, dict):
-                continue
-            current_hints = {
-                key_fingerprint(entry)
-                for entry in ((providers_cfg.get(prov) or {}).get("keys") or [])
-                if key_fingerprint(entry)
-            }
-            retained = {
-                hint: copy.deepcopy(entry)
-                for hint, entry in entries.items()
-                if hint in current_hints and isinstance(entry, dict)
-            }
-            # Always overwrite: when every key was replaced, `retained` is empty
-            # and the merged snapshot would otherwise keep the previous
-            # provider's dead fingerprints alive in the live config.
-            if retained:
-                key_caps[prov] = retained
-            else:
-                key_caps.pop(prov, None)
-    model_registry.clear_cache()
-    new_router = UpstreamRouter(new_config)
-    if old_router is not None:
-        new_router.migrate_state_from(old_router)
-    model_registry.rebuild_models_union_snapshot(new_config, new_router)
-    new_routing = new_config.get("routing") or {}
-    old_routing = (CONFIG.get("routing") or {}) if CONFIG else {}
-    new_transport = (
-        bool(new_routing.get("verify_ssl", True)),
-        new_routing.get("connect_timeout_s", 15),
-        new_routing.get("pool_maxsize"),
-        (new_config.get("server") or {}).get("max_workers", 20),
-    )
-    old_transport = (
-        bool(old_routing.get("verify_ssl", True)),
-        old_routing.get("connect_timeout_s", 15),
-        old_routing.get("pool_maxsize"),
-        (CONFIG.get("server") or {}).get("max_workers", 20) if CONFIG else None,
-    )
-    if (
-        old_upstream_client is not None
-        and isinstance(OpenAIUpstreamClient, type)
-        and type(old_upstream_client) is OpenAIUpstreamClient
-        and new_transport == old_transport
-    ):
-        old_upstream_client.config = new_config
-        new_upstream_client = old_upstream_client
-    else:
-        new_upstream_client = OpenAIUpstreamClient(new_config)
-    new_observability = ProxyObservability(new_config, restore_history=old_obs is None)
-    if old_obs is not None:
-        new_observability.migrate_counters_from(old_obs)
-    # Audit tail and conversion-diagnostics counters are handed over from the
-    # previous instances instead of being re-read from disk. On a hot-swap the
-    # old objects already hold that state in memory, so re-scanning the audit
-    # JSONL tail and line-counting every retained diagnostics file (up to
-    # retained_files x max_file_bytes) would be wasted I/O on every admin save.
-    new_audit = AdminAuditStore(new_config, load_tail=old_audit is None)
-    if old_audit is not None:
-        new_audit.migrate_state_from(old_audit)
-    new_conversion_diagnostics = ConversionDiagnosticStore(new_config, load_existing=old_conversion_diagnostics is None)
-    if old_conversion_diagnostics is not None:
-        new_conversion_diagnostics.migrate_state_from(old_conversion_diagnostics)
+    with _RUNTIME_CONFIG_APPLY_LOCK:
+        old_router = ROUTER
+        old_obs = OBSERVABILITY
+        old_audit = AUDIT
+        old_upstream_client = UPSTREAM_CLIENT
+        old_conversion_diagnostics = CONVERSION_DIAGNOSTICS
+        old_caps = dict(((CONFIG.get("models") or {}).get("provider_model_capabilities") or {})) if CONFIG else {}
+        old_key_caps = dict(((CONFIG.get("models") or {}).get("provider_key_model_capabilities") or {})) if CONFIG else {}
+        new_config = apply_env_overlays(new_config)
+        # Preserve provider model capabilities across runtime config reloads.
+        # Capability entries are replaced atomically per provider on discovery
+        # rather than mutated in place, so a shallow dict copy avoids deep-copying
+        # >1 MB of nested capability dicts on every admin save.
+        if old_caps:
+            providers_cfg = new_config.get("providers") or {}
+            models_cfg = new_config.setdefault("models", {})
+            caps = models_cfg.setdefault("provider_model_capabilities", {})
+            for prov, entry in list(old_caps.items()):
+                if prov in providers_cfg and isinstance(entry, dict):
+                    caps[prov] = dict(entry)
+        if old_key_caps:
+            providers_cfg = new_config.get("providers") or {}
+            models_cfg = new_config.setdefault("models", {})
+            key_caps = models_cfg.setdefault("provider_key_model_capabilities", {})
+            for prov, entries in list(old_key_caps.items()):
+                if prov not in providers_cfg or not isinstance(entries, dict):
+                    continue
+                current_hints = {
+                    key_fingerprint(entry)
+                    for entry in ((providers_cfg.get(prov) or {}).get("keys") or [])
+                    if key_fingerprint(entry)
+                }
+                retained = {
+                    hint: dict(entry)
+                    for hint, entry in entries.items()
+                    if hint in current_hints and isinstance(entry, dict)
+                }
+                # Always overwrite: when every key was replaced, `retained` is empty
+                # and the merged snapshot would otherwise keep the previous
+                # provider's dead fingerprints alive in the live config.
+                if retained:
+                    key_caps[prov] = retained
+                else:
+                    key_caps.pop(prov, None)
+        model_registry.clear_cache()
+        new_router = UpstreamRouter(new_config)
+        if old_router is not None:
+            new_router.migrate_state_from(old_router)
+        model_registry.rebuild_models_union_snapshot(new_config, new_router)
+        new_routing = new_config.get("routing") or {}
+        old_routing = (CONFIG.get("routing") or {}) if CONFIG else {}
+        new_transport = (
+            bool(new_routing.get("verify_ssl", True)),
+            new_routing.get("connect_timeout_s", 15),
+            new_routing.get("pool_maxsize"),
+            (new_config.get("server") or {}).get("max_workers", 20),
+        )
+        old_transport = (
+            bool(old_routing.get("verify_ssl", True)),
+            old_routing.get("connect_timeout_s", 15),
+            old_routing.get("pool_maxsize"),
+            (CONFIG.get("server") or {}).get("max_workers", 20) if CONFIG else None,
+        )
+        if (
+            old_upstream_client is not None
+            and isinstance(OpenAIUpstreamClient, type)
+            and type(old_upstream_client) is OpenAIUpstreamClient
+            and new_transport == old_transport
+        ):
+            old_upstream_client.config = new_config
+            new_upstream_client = old_upstream_client
+        else:
+            new_upstream_client = OpenAIUpstreamClient(new_config)
+        new_observability = ProxyObservability(new_config, restore_history=old_obs is None)
+        if old_obs is not None:
+            new_observability.migrate_counters_from(old_obs)
+        # Audit tail and conversion-diagnostics counters are handed over from the
+        # previous instances instead of being re-read from disk. On a hot-swap the
+        # old objects already hold that state in memory, so re-scanning the audit
+        # JSONL tail and line-counting every retained diagnostics file (up to
+        # retained_files x max_file_bytes) would be wasted I/O on every admin save.
+        new_audit = AdminAuditStore(new_config, load_tail=old_audit is None)
+        if old_audit is not None:
+            new_audit.migrate_state_from(old_audit)
+        new_conversion_diagnostics = ConversionDiagnosticStore(new_config, load_existing=old_conversion_diagnostics is None)
+        if old_conversion_diagnostics is not None:
+            new_conversion_diagnostics.migrate_state_from(old_conversion_diagnostics)
 
-    # Atomic swap: a single STORE_GLOBAL on RUNTIME is the linearization point.
-    # Every reader that captured RUNTIME before this line keeps the old set;
-    # every reader after sees the new set. The legacy module globals below are
-    # refreshed for backwards compatibility only and are not relied on for
-    # request-thread consistency.
-    new_runtime = RuntimeContext(new_config, new_router, new_upstream_client, new_observability, new_audit)
-    RUNTIME = new_runtime
-    CONFIG = new_config
-    configure_responses_session_store(new_config)
-    configure_google_signature_store(new_config)
-    ROUTER = new_router
-    UPSTREAM_CLIENT = new_upstream_client
-    OBSERVABILITY = new_observability
-    AUDIT = new_audit
-    CONVERSION_DIAGNOSTICS = new_conversion_diagnostics
-    _refresh_model_mapping_globals()
-    # After a config reload, re-scan providers through the discovery queue so
-    # newly added providers get discovered and removed ones are dropped. The
-    # queue's per-provider TTL/retry cadence prevents a reload storm.
-    if MODEL_DISCOVERY_QUEUE is not None:
-        MODEL_DISCOVERY_QUEUE.enqueue_all(force=False)
-    if persist_state:
-        _save_router_state()
+        # Atomic swap: a single STORE_GLOBAL on RUNTIME is the linearization point.
+        # Every reader that captured RUNTIME before this line keeps the old set;
+        # every reader after sees the new set. The legacy module globals below are
+        # refreshed for backwards compatibility only and are not relied on for
+        # request-thread consistency.
+        new_runtime = RuntimeContext(new_config, new_router, new_upstream_client, new_observability, new_audit)
+        RUNTIME = new_runtime
+        CONFIG = new_config
+        configure_responses_session_store(new_config)
+        configure_google_signature_store(new_config)
+        ROUTER = new_router
+        UPSTREAM_CLIENT = new_upstream_client
+        OBSERVABILITY = new_observability
+        AUDIT = new_audit
+        CONVERSION_DIAGNOSTICS = new_conversion_diagnostics
+        _refresh_model_mapping_globals()
+        with _JSON_RESPONSE_CACHE_LOCK:
+            _JSON_RESPONSE_CACHE.clear()
+        # After a config reload, re-scan providers through the discovery queue so
+        # newly added providers get discovered and removed ones are dropped. The
+        # queue's per-provider TTL/retry cadence prevents a reload storm.
+        if MODEL_DISCOVERY_QUEUE is not None:
+            MODEL_DISCOVERY_QUEUE.enqueue_all(force=False)
+        if persist_state:
+            if defer_state_save:
+                _schedule_save_router_state(delay_s=1.5)
+            else:
+                _save_router_state()
 
     # Deferred cleanup of the old upstream client. We must NOT close it
     # synchronously because in-flight requests may still be using the old
@@ -5489,6 +5514,55 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
             # caller after the status line was already buffered.
             pass
 
+    def _resp_json_cached(self, cache_key, producer, status=200, extra_headers=None, etag=False):
+        """Serve a JSON response with cached serialized/gzipped bytes and ETag.
+
+        Avoids rebuilding large snapshots (e.g. 1.1 MB capabilities), running
+        json.dumps, hashing SHA-256, and gzipping on every poll or 304 check.
+        """
+        entry = None
+        if status == 200 and cache_key is not None:
+            with _JSON_RESPONSE_CACHE_LOCK:
+                entry = _JSON_RESPONSE_CACHE.get(cache_key)
+        if entry is None:
+            data = producer()
+            raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            gz = gzip.compress(raw, compresslevel=4) if len(raw) >= 2048 else None
+            tag = ('"' + hashlib.sha256(raw).hexdigest() + '"') if etag and status == 200 else None
+            entry = (raw, gz, tag)
+            if status == 200 and cache_key is not None:
+                with _JSON_RESPONSE_CACHE_LOCK:
+                    if len(_JSON_RESPONSE_CACHE) >= 24:
+                        _JSON_RESPONSE_CACHE.clear()
+                    _JSON_RESPONSE_CACHE[cache_key] = entry
+        raw, gz, response_etag = entry
+        try:
+            headers_obj = getattr(self, "headers", None)
+            if_none_match = headers_obj.get("If-None-Match") if headers_obj is not None else None
+            accept_enc = str(headers_obj.get("Accept-Encoding") or "").lower() if headers_obj is not None else ""
+            if etag and response_etag and if_none_match == response_etag:
+                self.send_response(304)
+                self.send_header("ETag", response_etag)
+                self.end_headers()
+                return
+            use_gzip = gz is not None and "gzip" in accept_enc
+            payload_bytes = gz if use_gzip else raw
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload_bytes)))
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if response_etag:
+                self.send_header("ETag", response_etag)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, _header_safe(v))
+            self.end_headers()
+            self.wfile.write(payload_bytes)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, UnicodeEncodeError):
+            pass
+
     def _resp_bytes(self, data: bytes, *, content_type: str, status: int = 200, extra_headers=None):
         try:
             self.send_response(status)
@@ -5754,9 +5828,22 @@ class Handler(BaseHTTPRequestHandler, admin_routes.AdminRoutesMixin):
                 models_payload = self.MODELS
             # A key with a model allowlist must not see models it cannot call;
             # admin bypass / open mode keep scope '*' and the full catalog.
-            self._resp_json(
-                filter_models_payload(models_payload, _client_key_models_scope())
-            )
+            scope = _client_key_models_scope()
+            no_store = {"Cache-Control": "no-store"}
+            if scope == "*" and isinstance(models_payload, dict):
+                cache_key = (
+                    "v1_models",
+                    id(models_payload),
+                    len(models_payload.get("data") or ()),
+                    model_registry.models_version(),
+                    model_registry.get_config_version(),
+                )
+                self._resp_json_cached(cache_key, lambda: models_payload, extra_headers=no_store)
+            else:
+                self._resp_json(
+                    filter_models_payload(models_payload, scope),
+                    extra_headers=no_store,
+                )
         else:
             self._resp_json({"error": {"message": f"unknown endpoint: {self.path}"}}, 404)
 

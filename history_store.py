@@ -447,6 +447,7 @@ class RequestHistoryStore:
             );
             CREATE INDEX IF NOT EXISTS idx_probe_events_ts ON probe_events(ts DESC);
             CREATE INDEX IF NOT EXISTS idx_probe_events_provider ON probe_events(provider, ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_probe_events_ts_prov_tier ON probe_events(ts, provider, idle_tier);
             """
         )
 

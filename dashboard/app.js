@@ -7285,52 +7285,86 @@
 	}));
 	//#endregion
 	//#region src/api.js
+	function fetchWithTimeout(url, options = {}, timeoutMs = 0) {
+		const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+		if (!effectiveTimeout || typeof AbortController !== "function") return fetch(url, options);
+		const controller = new AbortController();
+		const externalSignal = options.signal;
+		let timedOut = false;
+		const onExternalAbort = () => controller.abort(externalSignal?.reason);
+		if (externalSignal) if (externalSignal.aborted) controller.abort(externalSignal.reason);
+		else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, effectiveTimeout);
+		return fetch(url, {
+			...options,
+			signal: controller.signal
+		}).catch((err) => {
+			if (timedOut) {
+				const timeoutErr = /* @__PURE__ */ new Error(`Request timed out after ${Math.round(effectiveTimeout / 1e3)}s`);
+				timeoutErr.name = "TimeoutError";
+				throw timeoutErr;
+			}
+			throw err;
+		}).finally(() => {
+			clearTimeout(timer);
+			if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+		});
+	}
 	function withAdmin(path) {
 		return path;
 	}
-	async function apiGet(path, { signal, cache = false } = {}) {
+	async function apiGet(path, { signal, cache = false, timeoutMs = DEFAULT_GET_TIMEOUT_MS } = {}) {
 		const url = withAdmin(path);
 		const cached = cache ? conditionalGetCache.get(url) : null;
 		const headers = state.adminKey ? { "X-Admin-Key": state.adminKey } : {};
 		if (cached?.etag) headers["If-None-Match"] = cached.etag;
-		const resp = await fetch(url, {
+		const resp = await fetchWithTimeout(url, {
 			headers,
 			signal
-		});
+		}, timeoutMs);
 		if (resp.status === 304 && cached) return cached.data;
 		const data = await readJson(resp);
 		if (!resp.ok) throw new Error(errorMessage(data, resp.status));
 		if (cache) {
 			const etag = resp.headers.get("ETag");
-			if (etag) conditionalGetCache.set(url, {
-				etag,
-				data
-			});
+			if (etag) {
+				if (conditionalGetCache.size >= MAX_CONDITIONAL_CACHE_ENTRIES && !conditionalGetCache.has(url)) {
+					const oldestKey = conditionalGetCache.keys().next().value;
+					if (oldestKey !== void 0) conditionalGetCache.delete(oldestKey);
+				}
+				conditionalGetCache.set(url, {
+					etag,
+					data
+				});
+			}
 		}
 		return data;
 	}
-	async function apiPost(path, body) {
-		const resp = await fetch(withAdmin(path), {
+	async function apiPost(path, body, { timeoutMs = DEFAULT_MUTATION_TIMEOUT_MS } = {}) {
+		const resp = await fetchWithTimeout(withAdmin(path), {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				...state.adminKey ? { "X-Admin-Key": state.adminKey } : {}
 			},
 			body: JSON.stringify(body || {})
-		});
+		}, timeoutMs);
 		const data = await readJson(resp);
 		if (!resp.ok) throw new Error(errorMessage(data, resp.status));
 		return data;
 	}
-	async function apiPatch(path, body) {
-		const resp = await fetch(withAdmin(path), {
+	async function apiPatch(path, body, { timeoutMs = DEFAULT_MUTATION_TIMEOUT_MS } = {}) {
+		const resp = await fetchWithTimeout(withAdmin(path), {
 			method: "PATCH",
 			headers: {
 				"Content-Type": "application/json",
 				...state.adminKey ? { "X-Admin-Key": state.adminKey } : {}
 			},
 			body: JSON.stringify(body || {})
-		});
+		}, timeoutMs);
 		const data = await readJson(resp);
 		if (!resp.ok) throw new Error(errorMessage(data, resp.status));
 		return data;
@@ -7345,10 +7379,13 @@
 	function errorMessage(data, status) {
 		return data?.error?.message || `HTTP ${status}`;
 	}
-	var conditionalGetCache;
+	var conditionalGetCache, MAX_CONDITIONAL_CACHE_ENTRIES, DEFAULT_GET_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS;
 	var init_api = __esmMin((() => {
 		init_state();
 		conditionalGetCache = /* @__PURE__ */ new Map();
+		MAX_CONDITIONAL_CACHE_ENTRIES = 64;
+		DEFAULT_GET_TIMEOUT_MS = 2e4;
+		DEFAULT_MUTATION_TIMEOUT_MS = 3e4;
 	}));
 	//#endregion
 	//#region src/provider-activity-window.mjs
@@ -10561,7 +10598,7 @@
 			try {
 				const coreEntries = [
 					["metrics", apiGet("/-/admin/metrics")],
-					["providerActivity", apiGet(`/-/admin/provider-activity?limit=60&include_events=${requestedView === "providers" ? "1" : "0"}`)],
+					["providerActivity", apiGet(`/-/admin/provider-activity?limit=60&include_events=${requestedView === "providers" ? "1" : "0"}`, { cache: true })],
 					["healthScores", apiGet("/-/admin/health/scores")],
 					["routerSnapshot", apiGet("/-/admin/router/snapshot")]
 				];
@@ -10674,18 +10711,18 @@
 					const providerActivityPath = `/-/admin/provider-activity?limit=60&include_events=${view === "providers" ? "1" : "0"}`;
 					const fetches = {
 						metrics: apiGet("/-/admin/metrics"),
-						providerActivity: apiGet(providerActivityPath),
+						providerActivity: apiGet(providerActivityPath, { cache: true }),
 						healthScores: apiGet("/-/admin/health/scores")
 					};
 					if (needStaticAdminData) {
 						fetches.status = apiGet("/-/admin/status");
-						fetches.models = apiGet("/-/admin/models/capabilities");
-						fetches.routing = apiGet("/-/admin/routing");
-						fetches.config = apiGet("/-/admin/config");
-						fetches.overlay = apiGet("/-/admin/config/overlay");
-						fetches.audit = apiGet("/-/admin/audit?limit=12");
+						fetches.models = apiGet("/-/admin/models/capabilities", { cache: true });
+						fetches.routing = apiGet("/-/admin/routing", { cache: true });
+						fetches.config = apiGet("/-/admin/config", { cache: true });
+						fetches.overlay = apiGet("/-/admin/config/overlay", { cache: true });
+						fetches.audit = apiGet("/-/admin/audit?limit=12", { cache: true });
 						fetches.conversionDiagnostics = apiGet("/-/admin/conversion-diagnostics");
-						fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20");
+						fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
 					}
 					if (needRecentRing) fetches.metricsFull = apiGet("/-/admin/metrics/full");
 					if (needTimeseries) fetches.timeseries = apiGet(timeseriesPath());
@@ -10720,7 +10757,7 @@
 						const isFirstSync = _lastModelsVersion === null;
 						_lastModelsVersion = metricsVersion;
 						if (!isFirstSync && !result.models) try {
-							if (acceptModelCapabilities(await apiGet("/-/admin/models/capabilities"))) state.data.version = Number(state.data.version || 0) + 1;
+							if (acceptModelCapabilities(await apiGet("/-/admin/models/capabilities", { cache: true }))) state.data.version = Number(state.data.version || 0) + 1;
 						} catch (_e) {}
 					}
 					state.data.version = Number(state.data.version || 0) + 1;
@@ -10775,13 +10812,13 @@
 			const statuses = Object.values(providers).filter((cap) => cap && typeof cap === "object").map((cap) => cap.status);
 			if (statuses.includes("pending")) return 3e3;
 			if (statuses.includes("stale")) return 8e3;
-			if (statuses.includes("error")) return 3e4;
+			if (statuses.includes("error")) return 12e4;
 			return 0;
 		}
 		async function refreshCapabilitiesOnly() {
 			if (!state.adminKey || document.hidden) return false;
 			try {
-				const changed = acceptModelCapabilities(await apiGet("/-/admin/models/capabilities"));
+				const changed = acceptModelCapabilities(await apiGet("/-/admin/models/capabilities", { cache: true }));
 				if (changed && state.view === "providers") {
 					state.forceModelCapsRender = true;
 					renderModelCapabilities();
@@ -20596,7 +20633,8 @@
 				scheduleBackgroundRefresh({
 					quiet: true,
 					preserveNotice: true,
-					staticData: true
+					staticData: true,
+					staticDomains: result?.config !== void 0 ? POST_CONFIG_MUTATION_DOMAINS : null
 				});
 				return true;
 			} catch (err) {
@@ -23128,13 +23166,31 @@
 			}
 			return null;
 		}
+		var PG_MODEL_DROPDOWN_LIMIT = 120;
 		async function pgLoadModels() {
+			if (pg.modelsLoading) return;
+			pg.modelsLoading = true;
+			const dropdown = el("pgModelDropdown");
+			if (dropdown && !dropdown.hidden && !pg.models.length) dropdown.innerHTML = `<div class="pg-model-empty">${escapeHtml(t("common.loading"))}</div>`;
 			try {
-				const data = await apiGet("/v1/models");
-				pg.models = (data?.data || data?.models || []).map((m) => m.id || m).sort();
+				const data = await apiGet("/v1/models", { timeoutMs: 15e3 });
+				const models = (data?.data || data?.models || []).map((m) => m.id || m).filter(Boolean);
+				if (models.length) pg.models = Array.from(new Set(models)).sort();
+				else {
+					const fallback = state.data?.models?.union_model_ids || [];
+					if (fallback.length) pg.models = Array.from(new Set(fallback)).sort();
+				}
 				pgPopulateModelSelect();
+				if (dropdown && !dropdown.hidden) pgShowModelDropdown();
 			} catch (err) {
-				pgStatus(t("pg.load_failed", { error: err.message }));
+				const fallback = state.data?.models?.union_model_ids || [];
+				if (!pg.models.length && fallback.length) {
+					pg.models = Array.from(new Set(fallback)).sort();
+					pgPopulateModelSelect();
+					if (dropdown && !dropdown.hidden) pgShowModelDropdown();
+				} else pgStatus(t("pg.load_failed", { error: err.message }));
+			} finally {
+				pg.modelsLoading = false;
 			}
 		}
 		function pgPopulateModelSelect() {
@@ -23153,11 +23209,14 @@
 			const dropdown = el("pgModelDropdown");
 			const searchInput = el("pgModelSearch");
 			if (!dropdown || !searchInput) return;
+			if (!pg.models.length && !pg.modelsLoading && state.adminKey) pgLoadModels();
 			const filtered = pgFilterModels(searchInput.value);
-			if (!filtered.length) dropdown.innerHTML = "<div class=\"pg-model-empty\">No models found</div>";
+			if (!filtered.length) dropdown.innerHTML = pg.modelsLoading ? `<div class="pg-model-empty">${escapeHtml(t("common.loading"))}</div>` : "<div class=\"pg-model-empty\">No models found</div>";
 			else {
 				const current = el("pgModel").value;
-				dropdown.innerHTML = filtered.map((id) => `<div class="pg-model-option${id === current ? " selected" : ""}" data-model="${pgEsc(id)}">${pgEsc(id)}</div>`).join("");
+				const visible = filtered.length > PG_MODEL_DROPDOWN_LIMIT ? filtered.slice(0, PG_MODEL_DROPDOWN_LIMIT) : filtered;
+				const moreHtml = filtered.length > PG_MODEL_DROPDOWN_LIMIT ? `<div class="pg-model-empty">${escapeHtml(`${visible.length} / ${filtered.length}`)}</div>` : "";
+				dropdown.innerHTML = visible.map((id) => `<div class="pg-model-option${id === current ? " selected" : ""}" data-model="${pgEsc(id)}">${pgEsc(id)}</div>`).join("") + moreHtml;
 			}
 			dropdown.hidden = false;
 		}
