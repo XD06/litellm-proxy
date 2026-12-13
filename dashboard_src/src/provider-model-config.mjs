@@ -422,3 +422,296 @@ export function resetLiveForm(root, selector) {
   form.reset();
   return true;
 }
+
+export function collectProviderStaticModels(providerConfig) {
+  const global = normalizeStaticModelIds(providerConfig?.static_models);
+  const globalKeys = new Set(global.map((id) => id.toLowerCase()));
+  const byGroup = {};
+  const byGroupKeys = {};
+  const all = [...global];
+  const seenAll = new Set(globalKeys);
+  const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+  for (const group of groups) {
+    if (!group || typeof group !== "object" || !group.id) continue;
+    const list = normalizeStaticModelIds(group.static_models);
+    byGroup[group.id] = list;
+    byGroupKeys[group.id] = new Set(list.map((id) => id.toLowerCase()));
+    for (const id of list) {
+      const k = id.toLowerCase();
+      if (!seenAll.has(k)) {
+        seenAll.add(k);
+        all.push(id);
+      }
+    }
+  }
+  const scopeOf = (id) => {
+    const k = String(id || "").trim().toLowerCase();
+    const groupIds = [];
+    for (const group of groups) {
+      if (group?.id && byGroupKeys[group.id]?.has(k)) groupIds.push(group.id);
+    }
+    return { isGlobal: globalKeys.has(k), groupIds };
+  };
+  return { global, byGroup, all, scopeOf, globalKeys, byGroupKeys };
+}
+
+export function isModelDisabledInGroup(group, item, disabledSetOverride = null) {
+  let disabledSet = disabledSetOverride;
+  if (!(disabledSet instanceof Set)) {
+    const disabled = Array.isArray(group?.disabled_models) ? group.disabled_models : [];
+    if (!disabled.length) return false;
+    disabledSet = new Set(
+      disabled.map((entry) => String(entry || "").trim().toLowerCase()).filter(Boolean),
+    );
+  }
+  if (!disabledSet.size) return false;
+  if (typeof item === "string") {
+    return disabledSet.has(item.trim().toLowerCase());
+  }
+  const candidates = [item?.raw, item?.label, item?.sourceModel]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  return candidates.some((c) => disabledSet.has(c));
+}
+
+export function groupSupportsCatalogModel(group, item, byKey, staticInfo, keyCatalogCount = 0) {
+  if (!group || typeof group !== "object") return false;
+  const raw = String(item?.raw || item?.label || "").trim();
+  const label = String(item?.label || item?.raw || "").trim();
+  const rawLower = raw.toLowerCase();
+  const labelLower = label.toLowerCase();
+  if (staticInfo) {
+    if (staticInfo.globalKeys instanceof Set) {
+      if (staticInfo.globalKeys.has(labelLower) || (rawLower && staticInfo.globalKeys.has(rawLower))) {
+        return true;
+      }
+    } else if ((staticInfo.global || []).some((m) => {
+      const k = m.toLowerCase();
+      return k === labelLower || (rawLower && k === rawLower);
+    })) {
+      return true;
+    }
+    const thisGroupKeys = staticInfo.byGroupKeys?.[group.id];
+    if (thisGroupKeys instanceof Set) {
+      if (thisGroupKeys.has(labelLower) || (rawLower && thisGroupKeys.has(rawLower))) {
+        return true;
+      }
+    } else if ((staticInfo.byGroup?.[group.id] || []).some((m) => {
+      const k = m.toLowerCase();
+      return k === labelLower || (rawLower && k === rawLower);
+    })) {
+      return true;
+    }
+  }
+  let inOtherStatic = false;
+  if (staticInfo?.byGroupKeys) {
+    for (const [gid, set] of Object.entries(staticInfo.byGroupKeys)) {
+      if (gid !== group.id && set instanceof Set && (set.has(labelLower) || (rawLower && set.has(rawLower)))) {
+        inOtherStatic = true;
+        break;
+      }
+    }
+  } else if (staticInfo?.byGroup) {
+    inOtherStatic = Object.entries(staticInfo.byGroup).some(
+      ([gid, list]) =>
+        gid !== group.id &&
+        list.some((m) => {
+          const k = m.toLowerCase();
+          return k === labelLower || (rawLower && k === rawLower);
+        }),
+    );
+  }
+  const keyIds = Array.isArray(group.key_ids) ? group.key_ids : [];
+  if (!keyIds.length) return false;
+  if (!(byKey instanceof Map) || !byKey.size || !keyCatalogCount) {
+    return !inOtherStatic;
+  }
+  const targets = [raw, label, rawLower, labelLower].filter(Boolean);
+  if (item?.variant && Array.isArray(item.variants)) {
+    for (const v of item.variants) {
+      const vm = String(v?.model || "").trim();
+      if (vm) {
+        targets.push(vm, vm.toLowerCase());
+      }
+    }
+  }
+  let anyUnknown = false;
+  for (const kid of keyIds) {
+    const keySet = byKey.get(kid);
+    if (!keySet) {
+      anyUnknown = true;
+      continue;
+    }
+    if (targets.some((t) => keySet.has(t))) return true;
+  }
+  return anyUnknown && !inOtherStatic;
+}
+
+export function prepareModelGroupContext(providerConfig, reservedNames = null) {
+  const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+  const staticInfo = collectProviderStaticModels(providerConfig);
+  const disabledSets = new Map();
+  groups.forEach((group) => {
+    const gid = String(group?.id || "");
+    if (!gid) return;
+    const disabled = Array.isArray(group?.disabled_models) ? group.disabled_models : [];
+    disabledSets.set(
+      gid,
+      new Set(disabled.map((entry) => String(entry || "").trim().toLowerCase()).filter(Boolean)),
+    );
+  });
+  const explicitByRaw = new Map();
+  (Array.isArray(providerConfig?.group_aliases) ? providerConfig.group_aliases : []).forEach((row) => {
+    const rawKey = String(row?.raw_model || "");
+    if (!rawKey) return;
+    let bucket = explicitByRaw.get(rawKey);
+    if (!bucket) {
+      bucket = [];
+      explicitByRaw.set(rawKey, bucket);
+    }
+    bucket.push(row);
+  });
+  const hiddenDefaults = new Set(
+    Array.isArray(providerConfig?.hidden_defaults) ? providerConfig.hidden_defaults : [],
+  );
+  const baseReserved = reservedNames instanceof Set ? reservedNames : null;
+  return { staticInfo, disabledSets, explicitByRaw, hiddenDefaults, baseReserved };
+}
+
+export function computeModelGroupSummary(
+  providerConfig,
+  item,
+  byKey,
+  keyCatalogCount = 0,
+  reservedNames = null,
+  precomputed = null,
+) {
+  const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+  if (!groups.length) return null;
+  const staticInfo = precomputed?.staticInfo || collectProviderStaticModels(providerConfig);
+  const raw = String(item?.raw || item?.label || "").trim();
+  const label = String(item?.label || item?.raw || "").trim();
+  const mode = providerConfig?.group_mode === "weighted" ? "weighted" : "priority";
+  const explicitRows = precomputed?.explicitByRaw
+    ? (precomputed.explicitByRaw.get(raw) || [])
+    : (Array.isArray(providerConfig?.group_aliases) ? providerConfig.group_aliases : [])
+      .filter((row) => row && row.raw_model === raw);
+  const hiddenDefaults = precomputed?.hiddenDefaults || new Set(
+    Array.isArray(providerConfig?.hidden_defaults) ? providerConfig.hidden_defaults : [],
+  );
+  const hideAllDefaults = Boolean(providerConfig?.hide_all_defaults);
+  const baseReserved = precomputed?.baseReserved !== undefined
+    ? precomputed.baseReserved
+    : (reservedNames instanceof Set ? reservedNames : null);
+  const localTaken = new Set();
+  if (label) localTaken.add(label);
+  if (raw) localTaken.add(raw);
+  explicitRows.forEach((row) => {
+    if (row?.alias) localTaken.add(String(row.alias).trim());
+  });
+
+  const groupRows = groups.map((group, colorIndex) => {
+    const gid = String(group?.id || "");
+    const supported = groupSupportsCatalogModel(group, item, byKey, staticInfo, keyCatalogCount);
+    const disabledInGroup = isModelDisabledInGroup(group, item, precomputed?.disabledSets?.get(gid) || null);
+    const explicitAlias = String(explicitRows.find((row) => row.group_id === gid)?.alias || "").trim();
+    const prefix = String(group?.alias_prefix || "").trim();
+    const suffix = String(group?.alias_suffix || "").trim();
+    let ruleRaw = "";
+    let ruleAlias = "";
+    let ruleCollision = false;
+    if (!explicitAlias && (prefix || suffix) && supported && !disabledInGroup && label) {
+      ruleRaw = `${prefix}${label}${suffix}`;
+      const validSyntax = Boolean(
+        ruleRaw &&
+        ruleRaw !== label &&
+        ruleRaw !== raw &&
+        /^[\w./-]{1,128}$/.test(ruleRaw),
+      );
+      if (!validSyntax || (baseReserved && baseReserved.has(ruleRaw)) || localTaken.has(ruleRaw)) {
+        ruleCollision = true;
+      } else {
+        ruleAlias = ruleRaw;
+        localTaken.add(ruleRaw);
+      }
+    }
+    const effectiveAlias = supported && !disabledInGroup ? (explicitAlias || ruleAlias) : "";
+    const excludesDefault = Boolean(group?.hide_default && effectiveAlias);
+    const hasKeys = Array.isArray(group?.key_ids) && group.key_ids.length > 0;
+    const servesDefault = Boolean(supported && !disabledInGroup && !excludesDefault && hasKeys);
+    return {
+      id: gid,
+      name: String(group?.name || gid),
+      colorIndex,
+      weight: Math.max(1, Number(group?.weight || 1)),
+      priority: Number(group?.priority ?? 1),
+      hasKeys,
+      supported,
+      disabledInGroup,
+      explicitAlias,
+      ruleRaw,
+      ruleAlias,
+      ruleCollision,
+      effectiveAlias,
+      hideDefaultRule: Boolean(group?.hide_default),
+      excludesDefault,
+      servesDefault,
+      sharePct: 0,
+      rank: null,
+    };
+  });
+
+  const defaultServers = groupRows.filter((row) => row.servesDefault);
+  if (mode === "weighted") {
+    const totalWeight = defaultServers.reduce((sum, row) => sum + row.weight, 0);
+    defaultServers.forEach((row) => {
+      row.sharePct = totalWeight > 0 ? Math.round((1000 * row.weight) / totalWeight) / 10 : 0;
+    });
+  } else {
+    const sorted = [...defaultServers].sort((a, b) => (b.priority - a.priority) || (a.colorIndex - b.colorIndex));
+    sorted.forEach((row, idx) => {
+      row.rank = idx + 1;
+    });
+  }
+
+  const hasAnyLiveAlias = groupRows.some((row) => Boolean(row.effectiveAlias));
+  const defaultHidden = Boolean(
+    hiddenDefaults.has(raw) ||
+    (hideAllDefaults && hasAnyLiveAlias) ||
+    defaultServers.length === 0,
+  );
+  const exposedNames = [];
+  if (!defaultHidden && label) {
+    exposedNames.push({ id: label, source: "default", groupId: "", groupName: "", colorIndex: -1 });
+  }
+  groupRows.forEach((row) => {
+    if (!row.effectiveAlias) return;
+    exposedNames.push({
+      id: row.effectiveAlias,
+      source: row.explicitAlias ? "explicit" : "rule",
+      groupId: row.id,
+      groupName: row.name,
+      colorIndex: row.colorIndex,
+    });
+  });
+
+  const supportingGroups = groupRows.filter((row) => row.supported);
+  const enabledGroups = supportingGroups.filter((row) => !row.disabledInGroup);
+  const partialDisabled = supportingGroups.length > 0 && enabledGroups.length < supportingGroups.length;
+  const allGroupsDisabled = supportingGroups.length > 0 && enabledGroups.length === 0;
+  const aliasCount = groupRows.filter((row) => Boolean(row.effectiveAlias)).length;
+
+  return {
+    mode,
+    groupRows,
+    supportingGroups,
+    enabledGroups,
+    defaultServers,
+    defaultHidden,
+    exposedNames,
+    partialDisabled,
+    allGroupsDisabled,
+    aliasCount,
+    hasAnyLiveAlias,
+  };
+}

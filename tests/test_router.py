@@ -2345,6 +2345,122 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(support_spy.call_count, first_support_calls)
         self.assertEqual(candidates_spy.call_count, first_candidate_calls)
 
+    def test_heterogeneous_four_key_groups_normalize_weights_and_clean_stale_scores(self):
+        import model_registry
+
+        cfg = base_config()
+        cfg["routing"]["default_provider_pool"] = ["alpha"]
+        cfg["providers"]["beta"]["enabled"] = False
+        keys = ["key-1", "key-2", "key-3", "key-4"]
+        fps = [key_fingerprint(k) for k in keys]
+        cfg["providers"]["alpha"]["keys"] = keys
+        cfg["providers"]["alpha"]["group_mode"] = "weighted"
+        cfg["providers"]["alpha"]["key_groups"] = [
+            {"id": "g1", "name": "K1", "weight": 25, "priority": 1, "key_ids": [fps[0][:10]]},
+            {"id": "g2", "name": "K2", "weight": 25, "priority": 2, "key_ids": [fps[1][:10]]},
+            {"id": "g3", "name": "K3", "weight": 25, "priority": 3, "key_ids": [fps[2][:10]]},
+            {"id": "g4", "name": "K4", "weight": 25, "priority": 4, "key_ids": [fps[3][:10]]},
+        ]
+        cfg["models"]["provider_model_capabilities"] = {
+            "alpha": {
+                "status": "ok",
+                "models": ["m-all", "m-k3k4"],
+                "canonical_map": {"m-all": "m-all", "m-k3k4": "m-k3k4"},
+            }
+        }
+        cfg["models"]["provider_key_model_capabilities"] = {
+            "alpha": {
+                fps[0]: {"status": "ok", "models": ["m-all"], "canonical_map": {"m-all": "m-all"}},
+                fps[1]: {"status": "ok", "models": ["m-all"], "canonical_map": {"m-all": "m-all"}},
+                fps[2]: {"status": "ok", "models": ["m-all", "m-k3k4"], "canonical_map": {"m-all": "m-all", "m-k3k4": "m-k3k4"}},
+                fps[3]: {"status": "ok", "models": ["m-all", "m-k3k4"], "canonical_map": {"m-all": "m-all", "m-k3k4": "m-k3k4"}},
+            }
+        }
+        model_registry.clear_cache()
+        router = UpstreamRouter(cfg)
+
+        # m-all across 4 groups at 25/25/25/25 -> 25 each in 100 requests.
+        first_all = [next(router.iter_attempts("m-all", False, f"req-all-{i}")).key_index for i in range(100)]
+        self.assertEqual([first_all.count(i) for i in range(4)], [25, 25, 25, 25])
+
+        # m-k3k4 only on k3 (idx 2) and k4 (idx 3) -> normalized 50/50 split!
+        first_k3k4 = [next(router.iter_attempts("m-k3k4", False, f"req-k3k4-{i}")).key_index for i in range(100)]
+        self.assertEqual([first_k3k4.count(i) for i in range(4)], [0, 0, 50, 50])
+
+        # Disable key 2 momentarily, route m-all so stale g3 score is dropped, then re-enable.
+        router.set_key_enabled("alpha", 2, False)
+        for i in range(6):
+            next(router.iter_attempts("m-all", False, f"req-cd-{i}"))
+        self.assertNotIn("g3", router._group_scores.get(("alpha", "m-all"), {}))
+        router.set_key_enabled("alpha", 2, True)
+        recovered = [next(router.iter_attempts("m-all", False, f"req-rec-{i}")).key_index for i in range(40)]
+        self.assertEqual([recovered.count(i) for i in range(4)], [10, 10, 10, 10])
+
+    def test_group_batch_suffix_routing_dynamic_discovery_and_hide_default(self):
+        import model_registry
+
+        cfg = base_config()
+        cfg["routing"]["default_provider_pool"] = ["alpha"]
+        cfg["providers"]["beta"]["enabled"] = False
+        keys = ["k1-basic", "k2-fast"]
+        fps = [key_fingerprint(k) for k in keys]
+        cfg["providers"]["alpha"]["keys"] = keys
+        cfg["providers"]["alpha"]["key_groups"] = [
+            {"id": "basic", "name": "Basic", "priority": 1, "key_ids": [fps[0][:10]]},
+            {
+                "id": "fast",
+                "name": "Fast",
+                "priority": 2,
+                "key_ids": [fps[1][:10]],
+                "alias_suffix": "-fast",
+                "hide_default": True,
+                "static_models": ["fast-only"],
+            },
+        ]
+        cfg["models"]["provider_model_capabilities"] = {
+            "alpha": {"status": "ok", "models": ["raw-m"], "canonical_map": {"m1": "raw-m"}}
+        }
+        cfg["models"]["provider_key_model_capabilities"] = {
+            "alpha": {
+                fps[0]: {"status": "ok", "models": ["raw-m"], "canonical_map": {"m1": "raw-m"}},
+                fps[1]: {"status": "ok", "models": ["raw-m"], "canonical_map": {"m1": "raw-m"}},
+            }
+        }
+        model_registry.clear_cache()
+        router = UpstreamRouter(cfg)
+
+        # fast has hide_default=True -> default "m1" only tries basic (key 0), while "m1-fast" tries fast (key 1).
+        self.assertEqual([a.key_index for a in router.iter_attempts("m1", False, "r1")], [0])
+        fast_attempts = list(router.iter_attempts("m1-fast", False, "r2"))
+        self.assertEqual([(a.key_index, a.provider_model) for a in fast_attempts], [(1, "raw-m")])
+
+        # Scoped static model on fast with hide_default=True -> default "fast-only" hidden, "fast-only-fast" routes to key 1.
+        self.assertEqual(list(router.iter_attempts("fast-only", False, "r-stat-def")), [])
+        self.assertEqual(
+            [(a.key_index, a.provider_model) for a in router.iter_attempts("fast-only-fast", False, "r-stat-fast")],
+            [(1, "fast-only")],
+        )
+
+        # Newly discovered model after startup becomes routable via -fast on bump_models_version().
+        cfg["models"]["provider_model_capabilities"]["alpha"]["models"].append("raw-m2")
+        cfg["models"]["provider_model_capabilities"]["alpha"]["canonical_map"]["m2"] = "raw-m2"
+        cfg["models"]["provider_key_model_capabilities"]["alpha"][fps[1]]["models"].append("raw-m2")
+        model_registry.bump_models_version()
+        m2_fast = list(router.iter_attempts("m2-fast", False, "r3"))
+        self.assertEqual([(a.key_index, a.provider_model) for a in m2_fast], [(1, "raw-m2")])
+
+        # Disabling raw-m in fast's disabled_models blocks m1-fast while keeping m1 on basic.
+        cfg["providers"]["alpha"]["key_groups"][1]["disabled_models"] = ["raw-m"]
+        model_registry.bump_models_version()
+        self.assertEqual(list(router.iter_attempts("m1-fast", False, "r4")), [])
+        trace = RoutingTrace()
+        attempts = list(router.iter_attempts("m1", False, "r5", routing_trace=trace))
+        self.assertEqual([a.key_index for a in attempts], [0])
+        selected = [ev for ev in trace.snapshot() if ev.get("code") == "selected"]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].get("key_group"), "Basic")
+        self.assertEqual(selected[0].get("key_group_id"), "basic")
+
 
 class GoogleAttemptUrlTests(unittest.TestCase):
     def test_plain_model_ids_unchanged(self):

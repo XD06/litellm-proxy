@@ -211,10 +211,12 @@ for (const key of new Set(modelTranslationKeys)) {
 }
 assert.doesNotMatch(translations, /"prov\.models\.by_key"/, "cancelled per-key catalog feature must not keep drawer translations");
 
-assert.match(styles, /\.provider-drawer-models\s*\{[\s\S]*grid-template-columns: repeat\(auto-fill, minmax\(118px, 1fr\)\)/, "all model catalogs must use dense responsive columns by default");
-assert.match(styles, /\.provider-drawer-models \.provider-model-chip\s*\{[\s\S]*min-height: 29px/, "default model chips must stay compact");
+assert.match(styles, /\.provider-drawer-models\s*\{[\s\S]*grid-template-columns: repeat\(auto-fill, minmax\(176px, 1fr\)\)/, "all model catalogs must use readable responsive columns by default");
+assert.match(styles, /\.provider-drawer-models \.provider-model-chip\s*\{[\s\S]*min-height: 44px/, "default model chips must have comfortable readable height");
 assert.match(styles, /\.provider-model-catalog\.is-large-catalog \.provider-drawer-models/, "large model catalogs must have dedicated scroll styles");
-assert.match(styles, /grid-template-columns: repeat\(auto-fill, minmax\(126px, 1fr\)\)/, "large model catalogs must keep dense responsive columns");
+assert.match(styles, /grid-template-columns: repeat\(auto-fill, minmax\(168px, 1fr\)\)/, "large model catalogs must keep readable responsive columns");
+assert.match(styles, /\.provider-model-catalog \.provider-model-toolbar\.has-group-filter\s*\{[\s\S]*grid-template-columns:/, "grouped model catalogs must allocate 5 toolbar tracks so the eye action does not wrap");
+assert.doesNotMatch(styles, /\.model-chip-toggle b::before/, "model catalog chips must use crisp icons instead of circular status dots");
 assert.match(styles, /overflow-y: auto/, "large model catalogs must scroll internally");
 assert.match(styles, /overscroll-behavior: contain/, "large model catalog scrolling must stay inside the drawer");
 assert.match(styles, /\.provider-model-rows\s*\{/, "small-catalog model rows must have dedicated styles");
@@ -232,7 +234,8 @@ assert.match(styles, /\.provider-model-draft-bar\s*\{[\s\S]*?color-mix\(in srgb,
 assert.match(styles, /\.provider-model-disclosure-chev/, "disclosure summaries must keep an explicit chevron");
 assert.match(styles, /\.model-chip-pending-flag/, "staged chips must carry a visible pending flag");
 assert.match(styles, /\.provider-overview-readiness/, "provider overview must style route readiness");
-assert.match(styles, /\.provider-overview-state-dot/, "provider overview must keep a visible state dot on the readiness ribbon");
+assert.match(styles, /\.provider-overview-state-icon/, "provider overview must keep a visible state icon on the readiness ribbon");
+assert.doesNotMatch(source, /provider-overview-state-dot/, "provider UI must use semantic icons instead of circular state dots");
 assert.match(styles, /\.provider-overview-kpis/, "provider overview must provide a compact KPI grid");
 assert.match(styles, /\.provider-activity-tab:focus-visible/, "activity sub-tabs must keep keyboard focus feedback");
 assert.match(styles, /\.provider-compatibility-clear/, "compatibility clear action must have a distinct visual treatment");
@@ -290,6 +293,7 @@ function configRegion(startMarker, endMarker) {
 const modelIdFn = configRegion("function modelId(", "export function normalizeStaticModelIds");
 const variantPlanFns = configRegion("export function normalizeVariantGroups(", "export function mergeProviderModelCatalogItems");
 const idHelpers = configRegion("export function providerModelSourceId(", "export function clearLiveFormField");
+const groupConfigHelpers = configSource.slice(configSource.indexOf("export function collectProviderStaticModels(")).replace(/^export /gm, "");
 const memberRowFn = sourceRegion("  function providerModelMemberRowHtml(", "  // Discovered upstream ids");
 const escapeHtmlFn = sourceRegion("  function escapeHtml(value) {", "\n  function ");
 const renderHarness = `
@@ -368,7 +372,7 @@ try {
   results.push({
     label: "variantRow",
     rowMode: variantRowHtml.includes("is-variant"),
-    dot: variantRowHtml.includes("provider-overview-state-dot variant"),
+    icon: variantRowHtml.includes("provider-model-state-icon state-icon-badge tone-variant"),
     badge: variantRowHtml.includes("badge variant"),
     summary: variantRowHtml.includes("prov.models.variant_group_summary"),
     tooltip: variantRowHtml.includes("grok-4.3 → xai/grok-4 (10)"),
@@ -410,6 +414,50 @@ try {
   const titleEnd = groupedHtml.indexOf('"', titleStart);
   const summaryEnd = groupedHtml.indexOf("</small>", titleEnd);
   results.push({ label: "groupSummary", title: groupedHtml.slice(titleStart, titleEnd), visibleText: groupedHtml.slice(titleEnd, summaryEnd) });
+  // Heterogeneous 4-group normalized share, single-row catalog with batch -fast + scoped static, and partial disable.
+  const heteroCfg = {
+    group_mode: "weighted",
+    static_models: [],
+    key_groups: [
+      { id: "g1", name: "K1", weight: 25, priority: 1, key_ids: ["k1"] },
+      { id: "g2", name: "K2", weight: 25, priority: 2, key_ids: ["k2"], alias_suffix: "-fast", disabled_models: ["m-shared"] },
+      { id: "g3", name: "K3", weight: 25, priority: 3, key_ids: ["k3"], static_models: ["g3-only"] },
+      { id: "g4", name: "K4", weight: 25, priority: 4, key_ids: ["k4"] },
+    ],
+  };
+  const heteroByKey = new Map([
+    ["k1", new Set(["m-shared", "m-k1k2"])],
+    ["k2", new Set(["m-shared", "m-k1k2"])],
+    ["k3", new Set(["m-k3k4", "m-shared"])],
+    ["k4", new Set(["m-k3k4"])],
+  ]);
+  const k3k4Sum = computeModelGroupSummary(heteroCfg, { label: "m-k3k4", raw: "m-k3k4" }, heteroByKey, 4);
+  const k1k2Sum = computeModelGroupSummary(heteroCfg, { label: "m-k1k2", raw: "m-k1k2" }, heteroByKey, 4, new Set(["m-k1k2-fast"]));
+  const sharedSum = computeModelGroupSummary(heteroCfg, { label: "m-shared", raw: "m-shared" }, heteroByKey, 4);
+  const batchCatalogHtml = catalogOf(providerDrawerModels({
+    name: "p-hetero",
+    config: heteroCfg,
+    capability: { status: "ok", keys: [
+      { key_id: "k1", status: "ok", models: ["m-shared"] },
+      { key_id: "k2", status: "ok", models: ["m-shared"] },
+      { key_id: "k3", status: "ok", models: ["m-shared"] },
+    ] },
+    modelItems: [{ label: "m-shared", sourceModel: "m-shared", raw: "m-shared", disabled: false, pending: false, manual: false }],
+  }));
+  results.push({
+    label: "hetero",
+    k3k4Shares: k3k4Sum.defaultServers.map((s) => [s.id, s.sharePct]),
+    k1k2Collision: k1k2Sum.groupRows.find((r) => r.id === "g2").ruleCollision,
+    sharedPartial: sharedSum.partialDisabled,
+    sharedEnabledCount: sharedSum.enabledGroups.length,
+    sharedSupportedCount: sharedSum.supportingGroups.length,
+    sharedAliases: sharedSum.exposedNames.map((n) => n.id),
+    singleRowCount: batchCatalogHtml.split("provider-model-row ").length - 1,
+    hasFastDuplicateRow: batchCatalogHtml.includes(">m-shared-fast<"),
+    hasPartialBadge: batchCatalogHtml.includes("provider-model-group-state is-partial"),
+    hasStaticScopeRow: batchCatalogHtml.includes(">g3-only<"),
+    hasToolbarGroupFilter: batchCatalogHtml.includes("provider-model-toolbar has-group-filter"),
+  });
   console.log("RENDER_RESULT " + JSON.stringify(results));
 } catch (error) {
   console.log("RENDER_THREW " + error.constructor.name + ": " + error.message);
@@ -420,7 +468,7 @@ try {
 const probePath = path.join(os.tmpdir(), `provider-drawer-render-${process.pid}.js`);
 // The pure helpers load first: their module-level constants must be initialised
 // before the harness below executes the render functions at the top level.
-fs.writeFileSync(probePath, `${escapeHtmlFn}\n${modelIdFn}\n${variantPlanFns}\n${idHelpers}\n${memberRowFn}\n${renderHarness}\n${catalogHelper}\n${modelRowRenderFn}\n${modelsRenderFn}\n`, "utf8");
+fs.writeFileSync(probePath, `${escapeHtmlFn}\n${modelIdFn}\n${variantPlanFns}\n${idHelpers}\n${groupConfigHelpers}\n${memberRowFn}\n${renderHarness}\n${catalogHelper}\n${modelRowRenderFn}\n${modelsRenderFn}\n`, "utf8");
 let renderOutput = "";
 try {
   renderOutput = execFileSync(process.execPath, [probePath], { encoding: "utf8" });
@@ -441,6 +489,22 @@ assert.equal(renderResults.empty.count, 0, "a provider without static models mus
 assert.equal(renderResults.groupSummary.title, "Group 1 · Group 2 · Group 3 · Group 4 · Group 5");
 assert.match(renderResults.groupSummary.visibleText, /prov\.models\.group_count/);
 assert.doesNotMatch(renderResults.groupSummary.visibleText, /Group [1-5]/);
+assert.deepStrictEqual(renderResults.hetero.k3k4Shares, [["g3", 50], ["g4", 50]], "heterogeneous model only on k3/k4 must normalize 25/25 to 50%/50%");
+assert.equal(renderResults.hetero.k1k2Collision, true, "batch suffix colliding with reserved name must be flagged as collision");
+assert.equal(renderResults.hetero.sharedPartial, true, "disabling m-shared in g2 must mark partialDisabled");
+assert.equal(renderResults.hetero.sharedEnabledCount, 2);
+assert.equal(renderResults.hetero.sharedSupportedCount, 3);
+assert.deepStrictEqual(renderResults.hetero.sharedAliases, ["m-shared"]);
+assert.equal(renderResults.hetero.singleRowCount, 2, "catalog must show 1 row for g3-only static and 1 row for m-shared");
+assert.equal(renderResults.hetero.hasFastDuplicateRow, false, "batch -fast alias must never duplicate catalog rows");
+assert.equal(renderResults.hetero.hasPartialBadge, true, "partial group disable must render partial state badge");
+assert.equal(renderResults.hetero.hasStaticScopeRow, true, "group-scoped static model must appear in merged catalog");
+assert.equal(renderResults.hetero.hasToolbarGroupFilter, true, "grouped catalog toolbar must emit has-group-filter");
+assert.match(keyCardRegion, /key-card-group|keyGroupPill/, "key cards must display key group membership");
+assert.match(keyCardRegion, /requestKeyNumber\(key\.index\)/, "key cards must use unified 1-based Key N numbering");
+assert.match(source, /function groupAliasFields[\s\S]*toggle-switch is-sm[\s\S]*data-group-enabled/, "group enable switches must use capsule switches");
+assert.match(source, /function groupAliasFields[\s\S]*toggle-switch is-sm[\s\S]*name="showDefault"/, "showDefault toggle must use capsule switches");
+assert.match(source, /function openKeyGroups[\s\S]*toggle-switch is-sm[\s\S]*data-hide-default/, "key-group alias-only switch must use capsule switches");
 assert.equal(renderResults.chipMode.staticBadge, true, "large catalogs must carry the visible static badge");
 assert.equal(renderResults.dedupe.count, 1, "a static model that discovery already returned must not render twice");
 assert.equal(renderResults.dedupe.isStaticClass, true, "a declared static id keeps its static marker on the row discovery returned");
@@ -465,7 +529,7 @@ assert.equal(renderResults.variant.chain, true, "the variant chip must carry the
 assert.equal(renderResults.variant.disableKey, true, "the variant row switch must stage the canonical id, not a raw upstream");
 assert.equal(renderResults.variant.leads, true, "variant groups must lead the catalog");
 assert.equal(renderResults.variantRow.rowMode, true, "the detailed row mode must mark variant groups");
-assert.equal(renderResults.variantRow.dot, true, "variant rows must use the dedicated state dot");
+assert.equal(renderResults.variantRow.icon, true, "variant rows must use the dedicated state icon");
 assert.equal(renderResults.variantRow.badge, true, "variant rows must use the dedicated badge tone");
 assert.equal(renderResults.variantRow.summary, true, "variant rows must describe the group in their sub line");
 assert.equal(renderResults.variantRow.tooltip, true, "detailed rows must carry the same chain tooltip as the chips");

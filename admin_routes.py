@@ -1563,11 +1563,36 @@ class AdminRoutesMixin:
 
             if len(parts) == 3 and parts[0] == "providers" and parts[2] == "key-groups":
                 provider = parts[1]
-                CONFIG_MANAGER.update_key_groups(provider, body.get("key_groups"), body.get("group_mode"), body.get("revision"))
+                CONFIG_MANAGER.update_key_groups(
+                    provider,
+                    body.get("key_groups"),
+                    body.get("group_mode"),
+                    body.get("revision"),
+                    hide_all_defaults=body.get("hide_all_defaults"),
+                )
                 _apply_runtime_config(CONFIG_MANAGER.config)
                 model_registry.bump_models_version()
                 self._audit_admin_event("key_groups_updated", target=provider)
                 return self._resp_json({"action": "key_groups_updated", "config": CONFIG_MANAGER.snapshot()})
+
+            if len(parts) == 3 and parts[0] == "providers" and parts[2] == "static-models":
+                provider = parts[1]
+                CONFIG_MANAGER.update_provider_static_models_scoped(
+                    provider,
+                    provider_static_models=body.get("provider_static_models"),
+                    group_static_models=body.get("group_static_models"),
+                    revision=body.get("revision"),
+                )
+                _apply_runtime_config(CONFIG_MANAGER.config)
+                model_registry.bump_models_version()
+                self._audit_admin_event("provider_static_models_updated", target=provider)
+                return self._resp_json(
+                    {
+                        "action": "provider_static_models_updated",
+                        "provider": provider,
+                        "config": CONFIG_MANAGER.snapshot(),
+                    }
+                )
 
             if len(parts) == 4 and parts[0] == "providers" and parts[2] == "models" and parts[3] == "map":
                 provider = parts[1]
@@ -1580,6 +1605,7 @@ class AdminRoutesMixin:
                     raw_model=raw_model,
                     old_model=old_model,
                     group_aliases=body.get("group_aliases"),
+                    group_disabled=body.get("group_disabled"),
                     hide_default=body.get("hide_default"),
                     revision=body.get("revision"),
                     aliases_only=body.get("aliases_only") is True,

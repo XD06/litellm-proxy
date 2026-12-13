@@ -999,6 +999,58 @@ class ChatProxyTests(unittest.TestCase):
         self.assertEqual(body["error"]["owner"], "proxy_routing")
         self.assertEqual(fake_router.iter_calls[0]["allowed_upstream_formats"], ["chat_completions", "responses", "anthropic_messages", "google_generate"])
 
+    def test_batch_suffix_alias_and_group_disabled_end_to_end(self):
+        import model_registry
+
+        cfg = self.config_with(routing={"native_nonstream_mode": "validated"})
+        cfg["providers"] = {
+            "alpha": {
+                "base_url": "https://alpha.example",
+                "keys": ["first", "second"],
+                "key_groups": [
+                    {"id": "a", "priority": 1, "key_ids": [key_fingerprint("first")[:10]]},
+                    {
+                        "id": "b",
+                        "priority": 2,
+                        "key_ids": [key_fingerprint("second")[:10]],
+                        "alias_suffix": "-fast",
+                        "hide_default": True,
+                    },
+                ],
+            }
+        }
+        cfg["models"] = {
+            "models_source": "union",
+            "provider_model_capabilities": {
+                "alpha": {"status": "ok", "models": ["raw"], "canonical_map": {"shared": "raw"}}
+            },
+        }
+        model_registry.clear_cache()
+        client = RawFakeClient(b'{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}')
+        obs = sse2json.ProxyObservability({"observability": {"recent_requests_limit": 10}})
+        with patch.object(sse2json, "CLIENT_KEYS", None), patch.object(sse2json, "CONFIG", cfg), patch.object(
+            sse2json, "ROUTER", UpstreamRouter(cfg)
+        ), patch.object(sse2json, "UPSTREAM_CLIENT", client), patch.object(sse2json, "OBSERVABILITY", obs):
+            status, body = self.run_server_post("/v1/chat/completions", {
+                "model": "shared-fast", "messages": [{"role": "user", "content": "hello"}],
+            })
+            self.assertEqual(status, 200, body)
+            self.assertEqual(client.calls[-1]["payload"]["model"], "raw")
+            self.assertEqual(client.calls[-1]["headers"]["Authorization"], "Bearer second")
+
+            # Disable "raw" in group b -> shared-fast fails with 503 while default "shared" still routes to group a.
+            cfg["providers"]["alpha"]["key_groups"][1]["disabled_models"] = ["raw"]
+            model_registry.bump_models_version()
+            status_dis, _ = self.run_server_post("/v1/chat/completions", {
+                "model": "shared-fast", "messages": [{"role": "user", "content": "hello"}],
+            })
+            self.assertEqual(status_dis, 503)
+            status_def, _ = self.run_server_post("/v1/chat/completions", {
+                "model": "shared", "messages": [{"role": "user", "content": "hello"}],
+            })
+            self.assertEqual(status_def, 200)
+            self.assertEqual(client.calls[-1]["headers"]["Authorization"], "Bearer first")
+
 
 if __name__ == "__main__":
     unittest.main()

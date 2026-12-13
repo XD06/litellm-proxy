@@ -1883,21 +1883,12 @@ def _collect_patrol_models(provider: str, observability=None, config=None, key_i
                     return candidates
 
     # 4. Static models
-    pcfg = ((cfg.get("providers") or {}).get(provider) or {})
-    static_models = pcfg.get("static_models")
-    if isinstance(static_models, list):
-        for entry in static_models:
-            if isinstance(entry, str):
-                mid = entry.strip()
-            elif isinstance(entry, dict):
-                mid = str(entry.get("id") or "").strip()
-            else:
-                mid = ""
-            if mid and mid not in seen and not model_registry.provider_model_disabled(cfg, provider, mid):
-                candidates.append((mid, "static"))
-                seen.add(mid)
-                if len(candidates) >= 5:
-                    return candidates
+    for mid in model_registry.provider_static_models(cfg, provider):
+        if mid not in seen and not model_registry.provider_model_disabled(cfg, provider, mid):
+            candidates.append((mid, "static"))
+            seen.add(mid)
+            if len(candidates) >= 5:
+                return candidates
 
     # 5. Route models
     routes = ((cfg.get("models") or {}).get("routes") or {})
@@ -2806,8 +2797,7 @@ def resolve_model(name, config=None):
         disable_map = DISABLE_MAP
         model_map = MODEL_MAP
     
-    if any(row["alias"] == name for pcfg in (cfg.get("providers") or {}).values()
-           for row in pcfg.get("group_aliases") or []):
+    if model_registry.is_group_alias(cfg, name):
         return name
     if disable_map:
         return name  # Pass through, no mapping
@@ -2981,16 +2971,9 @@ def _provider_supports_model(provider: str, model: str, config: dict) -> bool:
         return False
 
     # 3. static_models
-    pcfg = (config.get("providers") or {}).get(provider) or {}
-    static_models = pcfg.get("static_models")
-    if isinstance(static_models, list):
-        for entry in static_models:
-            if isinstance(entry, str):
-                if entry.strip() == model:
-                    return True
-            elif isinstance(entry, dict):
-                if str(entry.get("id") or "").strip() == model:
-                    return True
+    for mid in model_registry.provider_static_models(config, provider):
+        if mid == model:
+            return True
 
     # 4. Routes that include this provider
     routes = models_cfg.get("routes") or {}
@@ -3051,18 +3034,9 @@ def _pick_probe_model_with_source(provider: str, observability=None, config=None
                 cfg, provider, mid_str, canonical_map
             ):
                 return mid_str, "manual_map"
-    pcfg = ((cfg.get("providers") or {}).get(provider) or {})
-    static_models = pcfg.get("static_models")
-    if isinstance(static_models, list):
-        for entry in static_models:
-            if isinstance(entry, str):
-                mid = entry.strip()
-            elif isinstance(entry, dict):
-                mid = str(entry.get("id") or "").strip()
-            else:
-                mid = ""
-            if mid and not model_registry.provider_model_disabled(cfg, provider, mid):
-                return mid, "static"
+    for mid in model_registry.provider_static_models(cfg, provider):
+        if not model_registry.provider_model_disabled(cfg, provider, mid):
+            return mid, "static"
     routes = ((cfg.get("models") or {}).get("routes") or {})
     if isinstance(routes, dict):
         for model, route in routes.items():

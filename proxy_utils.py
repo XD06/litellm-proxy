@@ -297,11 +297,16 @@ def resolve_client_ip(
     return peer, "peer"
 
 
+@lru_cache(maxsize=2048)
+def _sha256_prefix16(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+
+
 def key_fingerprint(entry: Any) -> str:
     raw_key = key_value(entry)
     if not raw_key:
         return ""
-    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
+    return _sha256_prefix16(raw_key)
 
 
 def key_proxy(entry: Any) -> Dict[str, str]:

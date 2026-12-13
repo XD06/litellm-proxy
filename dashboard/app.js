@@ -519,7 +519,8 @@
 			},
 			providerModelFilters: {
 				search: "",
-				status: ""
+				status: "",
+				group: ""
 			},
 			providerModelViewMode: "auto",
 			providerModelDrafts: {},
@@ -3222,6 +3223,14 @@
 				en: "Filter model status",
 				zh: "筛选模型状态"
 			},
+			"prov.models.filter_group": {
+				en: "Filter by key group",
+				zh: "按密钥分组筛选"
+			},
+			"prov.models.all_groups": {
+				en: "All groups",
+				zh: "全部组"
+			},
 			"prov.models.all": {
 				en: "All models",
 				zh: "全部模型"
@@ -5638,6 +5647,122 @@
 				en: "Save",
 				zh: "保存"
 			},
+			"group.prefix": {
+				en: "Batch prefix",
+				zh: "批量前缀"
+			},
+			"group.suffix": {
+				en: "Batch suffix",
+				zh: "批量后缀"
+			},
+			"group.prefix_ph": {
+				en: "Prefix, e.g. fast-",
+				zh: "前缀，如 fast-"
+			},
+			"group.suffix_ph": {
+				en: "Suffix, e.g. -fast",
+				zh: "后缀，如 -fast"
+			},
+			"group.alias_only": {
+				en: "Alias only",
+				zh: "仅别名"
+			},
+			"group.alias_only_tip": {
+				en: "Exclude this group from the default model name when a group alias is active",
+				zh: "存在有效分组别名时，此分组不再参与默认模型名调度"
+			},
+			"group.hide_all_defaults": {
+				en: "Hide default name for all models with live group aliases",
+				zh: "隐藏所有带有效分组别名模型的默认名"
+			},
+			"group.mode_hint_weighted": {
+				en: "Split normalizes automatically per model across groups that support and enable it.",
+				zh: "比例按每个模型实际支持且未禁用的分组自动重算（如 4 组各 25%，仅 2 组支持时自动变为各 50%）。"
+			},
+			"group.mode_hint_priority": {
+				en: "Each model tries groups from highest to lowest priority among groups that support and enable it.",
+				zh: "优先级按每个模型实际支持且未禁用的分组从高到低依次故障转移。"
+			},
+			"group.models_count": {
+				en: "{count} models",
+				zh: "{count} 个模型"
+			},
+			"group.disabled_badge": {
+				en: "{count} disabled",
+				zh: "{count} 禁用"
+			},
+			"group.static_badge": {
+				en: "{count} static",
+				zh: "{count} 静态"
+			},
+			"group.rule_preview": {
+				en: "e.g. {sample} → {alias}",
+				zh: "示例 {sample} → {alias}"
+			},
+			"group.rule_auto": {
+				en: "Rule: {alias}",
+				zh: "规则：{alias}"
+			},
+			"group.rule_tag": {
+				en: "rule",
+				zh: "批量规则"
+			},
+			"group.rule_conflict": {
+				en: "conflict",
+				zh: "冲突跳过"
+			},
+			"group.unsupported_short": {
+				en: "not in group",
+				zh: "组内未包含"
+			},
+			"group.model_routing": {
+				en: "Effective routing for this model",
+				zh: "当前模型实际分组调度"
+			},
+			"group.no_active_groups": {
+				en: "No active groups serve this model",
+				zh: "当前无可用分组服务此模型"
+			},
+			"group.enable_in_group": {
+				en: "Enable model in {group}",
+				zh: "在「{group}」启用此模型"
+			},
+			"group.all_groups": {
+				en: "All groups",
+				zh: "全部组"
+			},
+			"group.static_scope": {
+				en: "Bind to groups",
+				zh: "绑定分组"
+			},
+			"group.static_scope_required": {
+				en: "Select All groups or at least one group.",
+				zh: "请选择「全部组」或至少勾选一个分组。"
+			},
+			"group.partial_enabled": {
+				en: "{on}/{total} groups",
+				zh: "{on}/{total} 组启用"
+			},
+			"group.partial_enabled_tip": {
+				en: "Enabled in {on} of {total} supporting groups",
+				zh: "{total} 个支持分组中有 {on} 个启用"
+			},
+			"group.alias_short": {
+				en: "aliases",
+				zh: "别名"
+			},
+			"group.exposed_names_tip": {
+				en: "Client names: {names}",
+				zh: "客户端可用名：{names}"
+			},
+			"group.unassigned_badge": {
+				en: "Ungrouped",
+				zh: "未分组"
+			},
+			"group.click_to_manage": {
+				en: "Manage key groups",
+				zh: "管理密钥分组"
+			},
 			"modal.copy_alias": {
 				en: "Copy model ID",
 				zh: "复制调用名"
@@ -5687,8 +5812,8 @@
 				zh: "提供该模型的密钥"
 			},
 			"modal.key_owner_none": {
-				en: "No per-key catalog match — test uses the provider catalog (key #0)",
-				zh: "无 key 级目录匹配 —— 将按 provider 级目录测试（key #0）"
+				en: "No per-key catalog match — test uses the provider catalog (Key 1)",
+				zh: "无 key 级目录匹配 —— 将按 provider 级目录测试（Key 1）"
 			},
 			"modal.rename_clash_title": {
 				en: "That name is taken",
@@ -5723,8 +5848,8 @@
 				zh: "{id} 已在静态名单里，请直接改这一个条目，或先移除它。"
 			},
 			"modal.test_via_key": {
-				en: "· key #{index}",
-				zh: "· key #{index}"
+				en: "· Key {index}",
+				zh: "· Key {index}"
 			},
 			"notice.model_mapping_saved_detail": {
 				en: "Saved: {name} → {raw}",
@@ -6873,6 +6998,10 @@
 			"req.key_number": {
 				en: "Key {index}",
 				zh: "Key {index}"
+			},
+			"req.key_with_meta": {
+				en: "{key} ({meta})",
+				zh: "{key}（{meta}）"
 			},
 			"req.key_unknown": {
 				en: "an available key",
@@ -8459,6 +8588,249 @@
 		if (!form || typeof form.reset !== "function") return false;
 		form.reset();
 		return true;
+	}
+	function collectProviderStaticModels(providerConfig) {
+		const global = normalizeStaticModelIds(providerConfig?.static_models);
+		const globalKeys = new Set(global.map((id) => id.toLowerCase()));
+		const byGroup = {};
+		const byGroupKeys = {};
+		const all = [...global];
+		const seenAll = new Set(globalKeys);
+		const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+		for (const group of groups) {
+			if (!group || typeof group !== "object" || !group.id) continue;
+			const list = normalizeStaticModelIds(group.static_models);
+			byGroup[group.id] = list;
+			byGroupKeys[group.id] = new Set(list.map((id) => id.toLowerCase()));
+			for (const id of list) {
+				const k = id.toLowerCase();
+				if (!seenAll.has(k)) {
+					seenAll.add(k);
+					all.push(id);
+				}
+			}
+		}
+		const scopeOf = (id) => {
+			const k = String(id || "").trim().toLowerCase();
+			const groupIds = [];
+			for (const group of groups) if (group?.id && byGroupKeys[group.id]?.has(k)) groupIds.push(group.id);
+			return {
+				isGlobal: globalKeys.has(k),
+				groupIds
+			};
+		};
+		return {
+			global,
+			byGroup,
+			all,
+			scopeOf,
+			globalKeys,
+			byGroupKeys
+		};
+	}
+	function isModelDisabledInGroup(group, item, disabledSetOverride = null) {
+		let disabledSet = disabledSetOverride;
+		if (!(disabledSet instanceof Set)) {
+			const disabled = Array.isArray(group?.disabled_models) ? group.disabled_models : [];
+			if (!disabled.length) return false;
+			disabledSet = new Set(disabled.map((entry) => String(entry || "").trim().toLowerCase()).filter(Boolean));
+		}
+		if (!disabledSet.size) return false;
+		if (typeof item === "string") return disabledSet.has(item.trim().toLowerCase());
+		return [
+			item?.raw,
+			item?.label,
+			item?.sourceModel
+		].map((v) => String(v || "").trim().toLowerCase()).filter(Boolean).some((c) => disabledSet.has(c));
+	}
+	function groupSupportsCatalogModel(group, item, byKey, staticInfo, keyCatalogCount = 0) {
+		if (!group || typeof group !== "object") return false;
+		const raw = String(item?.raw || item?.label || "").trim();
+		const label = String(item?.label || item?.raw || "").trim();
+		const rawLower = raw.toLowerCase();
+		const labelLower = label.toLowerCase();
+		if (staticInfo) {
+			if (staticInfo.globalKeys instanceof Set) {
+				if (staticInfo.globalKeys.has(labelLower) || rawLower && staticInfo.globalKeys.has(rawLower)) return true;
+			} else if ((staticInfo.global || []).some((m) => {
+				const k = m.toLowerCase();
+				return k === labelLower || rawLower && k === rawLower;
+			})) return true;
+			const thisGroupKeys = staticInfo.byGroupKeys?.[group.id];
+			if (thisGroupKeys instanceof Set) {
+				if (thisGroupKeys.has(labelLower) || rawLower && thisGroupKeys.has(rawLower)) return true;
+			} else if ((staticInfo.byGroup?.[group.id] || []).some((m) => {
+				const k = m.toLowerCase();
+				return k === labelLower || rawLower && k === rawLower;
+			})) return true;
+		}
+		let inOtherStatic = false;
+		if (staticInfo?.byGroupKeys) {
+			for (const [gid, set] of Object.entries(staticInfo.byGroupKeys)) if (gid !== group.id && set instanceof Set && (set.has(labelLower) || rawLower && set.has(rawLower))) {
+				inOtherStatic = true;
+				break;
+			}
+		} else if (staticInfo?.byGroup) inOtherStatic = Object.entries(staticInfo.byGroup).some(([gid, list]) => gid !== group.id && list.some((m) => {
+			const k = m.toLowerCase();
+			return k === labelLower || rawLower && k === rawLower;
+		}));
+		const keyIds = Array.isArray(group.key_ids) ? group.key_ids : [];
+		if (!keyIds.length) return false;
+		if (!(byKey instanceof Map) || !byKey.size || !keyCatalogCount) return !inOtherStatic;
+		const targets = [
+			raw,
+			label,
+			rawLower,
+			labelLower
+		].filter(Boolean);
+		if (item?.variant && Array.isArray(item.variants)) for (const v of item.variants) {
+			const vm = String(v?.model || "").trim();
+			if (vm) targets.push(vm, vm.toLowerCase());
+		}
+		let anyUnknown = false;
+		for (const kid of keyIds) {
+			const keySet = byKey.get(kid);
+			if (!keySet) {
+				anyUnknown = true;
+				continue;
+			}
+			if (targets.some((t) => keySet.has(t))) return true;
+		}
+		return anyUnknown && !inOtherStatic;
+	}
+	function prepareModelGroupContext(providerConfig, reservedNames = null) {
+		const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+		const staticInfo = collectProviderStaticModels(providerConfig);
+		const disabledSets = /* @__PURE__ */ new Map();
+		groups.forEach((group) => {
+			const gid = String(group?.id || "");
+			if (!gid) return;
+			const disabled = Array.isArray(group?.disabled_models) ? group.disabled_models : [];
+			disabledSets.set(gid, new Set(disabled.map((entry) => String(entry || "").trim().toLowerCase()).filter(Boolean)));
+		});
+		const explicitByRaw = /* @__PURE__ */ new Map();
+		(Array.isArray(providerConfig?.group_aliases) ? providerConfig.group_aliases : []).forEach((row) => {
+			const rawKey = String(row?.raw_model || "");
+			if (!rawKey) return;
+			let bucket = explicitByRaw.get(rawKey);
+			if (!bucket) {
+				bucket = [];
+				explicitByRaw.set(rawKey, bucket);
+			}
+			bucket.push(row);
+		});
+		return {
+			staticInfo,
+			disabledSets,
+			explicitByRaw,
+			hiddenDefaults: new Set(Array.isArray(providerConfig?.hidden_defaults) ? providerConfig.hidden_defaults : []),
+			baseReserved: reservedNames instanceof Set ? reservedNames : null
+		};
+	}
+	function computeModelGroupSummary(providerConfig, item, byKey, keyCatalogCount = 0, reservedNames = null, precomputed = null) {
+		const groups = Array.isArray(providerConfig?.key_groups) ? providerConfig.key_groups : [];
+		if (!groups.length) return null;
+		const staticInfo = precomputed?.staticInfo || collectProviderStaticModels(providerConfig);
+		const raw = String(item?.raw || item?.label || "").trim();
+		const label = String(item?.label || item?.raw || "").trim();
+		const mode = providerConfig?.group_mode === "weighted" ? "weighted" : "priority";
+		const explicitRows = precomputed?.explicitByRaw ? precomputed.explicitByRaw.get(raw) || [] : (Array.isArray(providerConfig?.group_aliases) ? providerConfig.group_aliases : []).filter((row) => row && row.raw_model === raw);
+		const hiddenDefaults = precomputed?.hiddenDefaults || new Set(Array.isArray(providerConfig?.hidden_defaults) ? providerConfig.hidden_defaults : []);
+		const hideAllDefaults = Boolean(providerConfig?.hide_all_defaults);
+		const baseReserved = precomputed?.baseReserved !== void 0 ? precomputed.baseReserved : reservedNames instanceof Set ? reservedNames : null;
+		const localTaken = /* @__PURE__ */ new Set();
+		if (label) localTaken.add(label);
+		if (raw) localTaken.add(raw);
+		explicitRows.forEach((row) => {
+			if (row?.alias) localTaken.add(String(row.alias).trim());
+		});
+		const groupRows = groups.map((group, colorIndex) => {
+			const gid = String(group?.id || "");
+			const supported = groupSupportsCatalogModel(group, item, byKey, staticInfo, keyCatalogCount);
+			const disabledInGroup = isModelDisabledInGroup(group, item, precomputed?.disabledSets?.get(gid) || null);
+			const explicitAlias = String(explicitRows.find((row) => row.group_id === gid)?.alias || "").trim();
+			const prefix = String(group?.alias_prefix || "").trim();
+			const suffix = String(group?.alias_suffix || "").trim();
+			let ruleRaw = "";
+			let ruleAlias = "";
+			let ruleCollision = false;
+			if (!explicitAlias && (prefix || suffix) && supported && !disabledInGroup && label) {
+				ruleRaw = `${prefix}${label}${suffix}`;
+				if (!Boolean(ruleRaw && ruleRaw !== label && ruleRaw !== raw && /^[\w./-]{1,128}$/.test(ruleRaw)) || baseReserved && baseReserved.has(ruleRaw) || localTaken.has(ruleRaw)) ruleCollision = true;
+				else {
+					ruleAlias = ruleRaw;
+					localTaken.add(ruleRaw);
+				}
+			}
+			const effectiveAlias = supported && !disabledInGroup ? explicitAlias || ruleAlias : "";
+			const excludesDefault = Boolean(group?.hide_default && effectiveAlias);
+			const hasKeys = Array.isArray(group?.key_ids) && group.key_ids.length > 0;
+			const servesDefault = Boolean(supported && !disabledInGroup && !excludesDefault && hasKeys);
+			return {
+				id: gid,
+				name: String(group?.name || gid),
+				colorIndex,
+				weight: Math.max(1, Number(group?.weight || 1)),
+				priority: Number(group?.priority ?? 1),
+				hasKeys,
+				supported,
+				disabledInGroup,
+				explicitAlias,
+				ruleRaw,
+				ruleAlias,
+				ruleCollision,
+				effectiveAlias,
+				hideDefaultRule: Boolean(group?.hide_default),
+				excludesDefault,
+				servesDefault,
+				sharePct: 0,
+				rank: null
+			};
+		});
+		const defaultServers = groupRows.filter((row) => row.servesDefault);
+		if (mode === "weighted") {
+			const totalWeight = defaultServers.reduce((sum, row) => sum + row.weight, 0);
+			defaultServers.forEach((row) => {
+				row.sharePct = totalWeight > 0 ? Math.round(1e3 * row.weight / totalWeight) / 10 : 0;
+			});
+		} else [...defaultServers].sort((a, b) => b.priority - a.priority || a.colorIndex - b.colorIndex).forEach((row, idx) => {
+			row.rank = idx + 1;
+		});
+		const hasAnyLiveAlias = groupRows.some((row) => Boolean(row.effectiveAlias));
+		const defaultHidden = Boolean(hiddenDefaults.has(raw) || hideAllDefaults && hasAnyLiveAlias || defaultServers.length === 0);
+		const exposedNames = [];
+		if (!defaultHidden && label) exposedNames.push({
+			id: label,
+			source: "default",
+			groupId: "",
+			groupName: "",
+			colorIndex: -1
+		});
+		groupRows.forEach((row) => {
+			if (!row.effectiveAlias) return;
+			exposedNames.push({
+				id: row.effectiveAlias,
+				source: row.explicitAlias ? "explicit" : "rule",
+				groupId: row.id,
+				groupName: row.name,
+				colorIndex: row.colorIndex
+			});
+		});
+		const supportingGroups = groupRows.filter((row) => row.supported);
+		const enabledGroups = supportingGroups.filter((row) => !row.disabledInGroup);
+		return {
+			mode,
+			groupRows,
+			supportingGroups,
+			enabledGroups,
+			defaultServers,
+			defaultHidden,
+			exposedNames,
+			partialDisabled: supportingGroups.length > 0 && enabledGroups.length < supportingGroups.length,
+			allGroupsDisabled: supportingGroups.length > 0 && enabledGroups.length === 0,
+			aliasCount: groupRows.filter((row) => Boolean(row.effectiveAlias)).length,
+			hasAnyLiveAlias
+		};
 	}
 	var CATALOG_SOURCE_ORDER;
 	var init_provider_model_config = __esmMin((() => {
@@ -13175,7 +13547,7 @@
 				const issue = view.activity.lastError?.reason || (view.keyStats.cooldown ? `${fmtInt(view.keyStats.cooldown)} key cooldown` : "");
 				return `
             <button class="overview-provider-row tone-${escapeHtml(view.runtimeState.badge)}" type="button" data-view-target="providers" title="Open providers">
-              <span class="provider-status-dot ${escapeHtml(view.runtimeState.badge)}"></span>
+              ${stateIconBadge(view.runtimeState.badge === "ok" ? "server" : view.runtimeState.badge === "warn" ? "clock" : "alert", view.runtimeState.badge, "overview-provider-state-icon")}
               <span class="overview-provider-main">
                 <strong class="mono">${escapeHtml(view.name)}</strong>
                 <small>${issue ? highlightKeywords(issue) : escapeHtml(stateLabel)}</small>
@@ -13936,7 +14308,7 @@
 				});
 				visibleLabels.add(normalized);
 			});
-			const staticModelsSet = new Set(normalizeStaticModelIds(state.data.config?.providers?.[name]?.static_models || []).map((m) => m.toLowerCase()));
+			const staticModelsSet = new Set(collectProviderStaticModels(state.data.config?.providers?.[name]).all.map((m) => m.toLowerCase()));
 			const mappedItems = items.map((item) => {
 				const sourceModel = providerModelSourceId(item);
 				const isStatic = staticModelsSet.has(sourceModel.toLowerCase());
@@ -14010,16 +14382,56 @@
 			});
 		}
 		function providerDrawerCatalogItems(view, visibleItems) {
+			const staticInfo = collectProviderStaticModels(view?.config);
 			const plan = planCatalogEntries({
 				items: view?.modelItems || [],
-				staticIds: normalizeStaticModelIds(view?.config?.static_models),
+				staticIds: staticInfo.all,
 				variantGroups: normalizeVariantGroups(state.data.config?.models?.provider_model_variants?.[view?.name] || {}),
 				disabledKeys: Object.keys(providerModelDisabledMap(view?.name))
 			});
 			const visibleKeys = new Set((visibleItems || []).map((item) => String(item.label || item.sourceModel || "").trim().toLowerCase()));
 			const keyGroups = view.config?.key_groups || [];
 			const catalogs = keyGroups.length ? view.capability?.keys || [] : [];
-			const byKey = new Map(catalogs.map((k) => [k.key_id, new Set([...k.models || [], ...Object.values(k.canonical_map || {})])]));
+			const byKey = /* @__PURE__ */ new Map();
+			catalogs.forEach((k) => {
+				if (!k || !k.key_id) return;
+				if (k.status && k.status !== "ok" && k.status !== "stale") return;
+				const set = /* @__PURE__ */ new Set();
+				[
+					...k.models || [],
+					...Object.values(k.canonical_map || {}),
+					...Object.keys(k.canonical_map || {})
+				].forEach((m) => {
+					const s = String(m || "").trim();
+					if (s) {
+						set.add(s);
+						set.add(s.toLowerCase());
+					}
+				});
+				byKey.set(k.key_id, set);
+			});
+			let reservedNames = null;
+			if (keyGroups.some((g) => String(g?.alias_prefix || "").trim() || String(g?.alias_suffix || "").trim())) {
+				reservedNames = /* @__PURE__ */ new Set();
+				const cfg = state.data?.config || {};
+				const modelsCfg = cfg.models || {};
+				Object.keys(modelsCfg.routes || {}).forEach((k) => reservedNames.add(k));
+				Object.keys(modelsCfg.client_model_map || {}).forEach((k) => reservedNames.add(k));
+				Object.values(modelsCfg.provider_model_map || {}).forEach((m) => Object.keys(m || {}).forEach((k) => reservedNames.add(k)));
+				Object.values(modelsCfg.provider_model_variants || {}).forEach((m) => Object.keys(m || {}).forEach((k) => reservedNames.add(k)));
+				Object.values(cfg.providers || {}).forEach((p) => {
+					collectProviderStaticModels(p).all.forEach((m) => reservedNames.add(m));
+					(p?.group_aliases || []).forEach((row) => {
+						if (row?.alias) reservedNames.add(row.alias);
+					});
+				});
+				Object.values(state.data?.status?.models?.providers || {}).forEach((cap) => {
+					Object.keys(cap?.canonical_map || {}).forEach((k) => reservedNames.add(k));
+					(cap?.models || []).forEach((m) => reservedNames.add(m));
+				});
+			}
+			const groupFilter = String(state.providerModelFilters?.group || "");
+			const groupSummaryCtx = keyGroups.length ? prepareModelGroupContext(view.config, reservedNames) : null;
 			const items = [];
 			for (const row of plan) {
 				const item = providerCatalogRowItem(view, row);
@@ -14027,7 +14439,13 @@
 					if (!row.variant && !row.static) continue;
 					if (!filteredProviderModelItems([item]).length) continue;
 				}
-				if (keyGroups.length) item.groupNames = keyGroups.filter((g) => g.key_ids.some((id) => !byKey.size || byKey.get(id)?.has(item.raw || item.label))).map((g) => g.name);
+				if (keyGroups.length) {
+					const summary = computeModelGroupSummary(view.config, item, byKey, catalogs.length, reservedNames, groupSummaryCtx);
+					item.groupNames = summary.supportingGroups.map((g) => g.name);
+					item.groupSummary = summary;
+					if (groupFilter && !summary.groupRows.some((g) => g.id === groupFilter && g.supported)) continue;
+				}
+				if (item.static) item.staticScope = staticInfo.scopeOf(item.label);
 				items.push(item);
 			}
 			return items;
@@ -14090,7 +14508,7 @@
 			};
 			Object.keys(state.data.config?.models?.provider_model_variants?.[provider] || {}).forEach((id) => add(id, "variant"));
 			Object.keys(state.data.config?.models?.provider_model_map?.[provider] || {}).forEach((id) => add(id, "renamed"));
-			normalizeStaticModelIds(state.data.config?.providers?.[provider]?.static_models).forEach((id) => add(id, "static"));
+			collectProviderStaticModels(state.data.config?.providers?.[provider]).all.forEach((id) => add(id, "static"));
 			providerRouteModels(provider).forEach((id) => add(id, "route"));
 			providerModelItems(provider, providerModelItemsCapability(provider)).forEach((entry) => {
 				if (!entry.manual) add(entry.label, "discovered");
@@ -14631,6 +15049,7 @@
 			state.providerOverviewActivityTab = "";
 			state.providerKeyOverridesOpen?.clear();
 			state.providerModelsDisclosuresOpen?.clear();
+			if (state.providerModelFilters) state.providerModelFilters.group = "";
 			state.providerRoutingContextOpen = false;
 			resetProviderActivityEventsCache(name);
 			const drawer = el("providerDrawer");
@@ -14908,6 +15327,17 @@
 			bindConfigProviderForms(root);
 			bindProviderModelRefreshButtons(root);
 			bindProviderModelDisableControls(root);
+			root.querySelectorAll(".config-static-models-form input[name=\"static_scope_all\"]").forEach((allBox) => {
+				if (allBox.dataset.boundStaticScopeAll) return;
+				allBox.dataset.boundStaticScopeAll = "1";
+				allBox.addEventListener("change", () => {
+					const form = allBox.closest("form");
+					if (!form) return;
+					form.querySelectorAll("input[name=\"static_scope_group\"]").forEach((box) => {
+						box.disabled = allBox.checked;
+					});
+				});
+			});
 			root.querySelectorAll(".config-static-models-form").forEach((form) => {
 				if (form.dataset.boundconfigstaticmodelsform) return;
 				form.dataset.boundconfigstaticmodelsform = "1";
@@ -14916,17 +15346,37 @@
 					const provider = form.dataset.provider || "";
 					const input = form.elements.namedItem("static_models");
 					const raw = String(input?.value || "").trim();
-					const models = mergeStaticModelIds(state.data.config?.providers?.[provider]?.static_models || [], raw);
-					if (await runConfigMutation(form, async () => {
-						const result = await apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}`, { static_models: models });
-						setNotice(t("notice.static_models_saved", { provider }), "ok");
-						return result;
-					}, {
-						resourceKey: `provider:${provider}`,
-						apply: (config) => {
-							if (config.providers?.[provider]) config.providers[provider].static_models = [...models];
-						}
-					})) clearLiveFormField(root, `.config-static-models-form[data-provider="${CSS.escape(provider)}"]`, "static_models");
+					if (!mergeStaticModelIds([], raw).length) return;
+					const pcfg = state.data.config?.providers?.[provider] || {};
+					const keyGroups = pcfg.key_groups || [];
+					const allBox = form.querySelector("input[name=\"static_scope_all\"]");
+					const scopeAll = !keyGroups.length || !allBox || allBox.checked;
+					const selectedGroupIds = scopeAll ? [] : [...form.querySelectorAll("input[name=\"static_scope_group\"]:checked")].map((el) => el.value);
+					if (!scopeAll && !selectedGroupIds.length) {
+						setNotice(t("group.static_scope_required"), "bad");
+						return;
+					}
+					let saved = false;
+					if (!keyGroups.length || scopeAll) {
+						const models = mergeStaticModelIds(pcfg.static_models || [], raw);
+						saved = await runConfigMutation(form, async () => {
+							const result = await apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}`, { static_models: models });
+							setNotice(t("notice.static_models_saved", { provider }), "ok");
+							return result;
+						}, {
+							resourceKey: `provider:${provider}`,
+							apply: (config) => {
+								if (config.providers?.[provider]) config.providers[provider].static_models = [...models];
+							}
+						});
+					} else {
+						const groupStaticPatch = {};
+						keyGroups.forEach((g) => {
+							if (selectedGroupIds.includes(g.id)) groupStaticPatch[g.id] = mergeStaticModelIds(g.static_models || [], raw);
+						});
+						saved = await updateProviderStaticModelsScoped(provider, { groupStaticModels: groupStaticPatch }, form);
+					}
+					if (saved) clearLiveFormField(root, `.config-static-models-form[data-provider="${CSS.escape(provider)}"]`, "static_models");
 				});
 			});
 			root.querySelectorAll("[data-clear-static-models]").forEach((button) => {
@@ -14934,6 +15384,18 @@
 				button.dataset.bounddataclearstaticmodels = "1";
 				button.addEventListener("click", async () => {
 					const provider = button.dataset.clearStaticModels || "";
+					const keyGroups = (state.data.config?.providers?.[provider] || {}).key_groups || [];
+					if (keyGroups.length) {
+						const groupStaticModels = {};
+						keyGroups.forEach((g) => {
+							if ((g.static_models || []).length) groupStaticModels[g.id] = [];
+						});
+						await updateProviderStaticModelsScoped(provider, {
+							providerStaticModels: [],
+							groupStaticModels
+						}, button, { cleared: true });
+						return;
+					}
 					await runOptimisticConfigAction(button, () => apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}`, { static_models: [] }), {
 						resourceKey: `provider:${provider}`,
 						apply: (config) => {
@@ -14952,7 +15414,21 @@
 				button.addEventListener("click", async () => {
 					const provider = button.dataset.deleteStaticProvider || "";
 					const model = button.dataset.deleteStaticModel || "";
-					const models = normalizeStaticModelIds(state.data.config?.providers?.[provider]?.static_models || []).filter((item) => item !== model);
+					const pcfg = state.data.config?.providers?.[provider] || {};
+					const keyGroups = pcfg.key_groups || [];
+					const models = normalizeStaticModelIds(pcfg.static_models || []).filter((item) => item !== model);
+					if (keyGroups.length) {
+						const groupStaticModels = {};
+						keyGroups.forEach((g) => {
+							const list = normalizeStaticModelIds(g.static_models || []);
+							if (list.includes(model)) groupStaticModels[g.id] = list.filter((item) => item !== model);
+						});
+						await updateProviderStaticModelsScoped(provider, {
+							providerStaticModels: models,
+							groupStaticModels
+						}, button, { removedModel: model });
+						return;
+					}
 					await runOptimisticConfigAction(button, () => apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}`, { static_models: models }), {
 						resourceKey: `provider:${provider}`,
 						apply: (config) => {
@@ -15034,7 +15510,7 @@
       <section class="provider-drawer-section provider-overview-workspace">
         <section class="provider-overview-readiness ${view.runtimeState.tone}" aria-label="${escapeHtml(t("prov.overview_readiness"))}">
           <div class="provider-overview-readiness-line1">
-            <span class="provider-overview-state-dot ${escapeHtml(dotTone)}" aria-hidden="true"></span>
+            ${stateIconBadge(dotTone === "ok" ? "check-circle" : dotTone === "warn" ? "clock" : dotTone === "bad" ? "alert" : "info", dotTone, "provider-overview-state-icon")}
             <h3>${escapeHtml(providerOverviewStateLabel(view.runtimeState.id))}</h3>
             <p class="provider-overview-readiness-sum">${escapeHtml(readinessSummary)}</p>
             <div class="provider-overview-readiness-side">
@@ -15255,7 +15731,7 @@
 			refreshRuntimeData({ forceViewData: true });
 		}
 		function groupDot(index) {
-			return `<i class="kg-dot kg-${index % 6}" aria-hidden="true"></i>`;
+			return `<span class="kg-icon kg-color-${index % 6}" aria-hidden="true">${iconSvg("layers")}</span>`;
 		}
 		function groupOptions(groups, selected) {
 			return groups.map((g) => `<option value="${escapeHtml(g.id)}" ${g.id === selected ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("");
@@ -15267,7 +15743,7 @@
 			const weighted = mode === "weighted";
 			if (!weighted) active.sort((a, b) => b.priority - a.priority);
 			return (weighted ? `<div class="kg-bar">${active.map((g) => `<i class="kg-${groups.indexOf(g) % 6}" style="flex:${Number(g.weight || 1)}"></i>`).join("")}</div>` : "") + `<div class="kg-legend">${active.map((g) => {
-				const members = keys.filter((k) => g.key_ids.includes(k.key_id)).map((k) => "#" + k.index);
+				const members = keys.filter((k) => g.key_ids.includes(k.key_id)).map((k) => requestKeyNumber(k.index) || `Key ${Number(k.index) + 1}`);
 				return `<span>${groupDot(groups.indexOf(g))}${escapeHtml(g.name)}
         <b>${weighted ? Math.round(1e3 * (g.weight || 1) / total) / 10 + "%" : "↑ " + Number(g.priority || 1)}</b>
         <small>${escapeHtml(members.join(" · "))}</small></span>`;
@@ -15280,10 +15756,49 @@
 			const groups = (cfg.key_groups || []).map((g) => ({
 				priority: 1,
 				weight: 1,
+				alias_prefix: "",
+				alias_suffix: "",
+				hide_default: false,
+				disabled_models: [],
+				static_models: [],
 				...g,
-				key_ids: [...g.key_ids]
+				key_ids: [...g.key_ids || []],
+				disabled_models: [...g.disabled_models || []],
+				static_models: [...g.static_models || []]
 			}));
 			let mode = cfg.group_mode || "priority";
+			let hideAllDefaults = Boolean(cfg.hide_all_defaults);
+			const catalogItems = providerViewModel(provider)?.modelItems || [];
+			const sampleModel = String(catalogItems[0]?.label || "gpt-5.4").trim();
+			const capability = providerModelItemsCapability(provider);
+			const keyCaps = Array.isArray(capability?.keys) ? capability.keys : [];
+			const byKey = /* @__PURE__ */ new Map();
+			keyCaps.forEach((k) => {
+				if (!k || !k.key_id || k.status && k.status !== "ok" && k.status !== "stale") return;
+				const set = /* @__PURE__ */ new Set();
+				[
+					...k.models || [],
+					...Object.values(k.canonical_map || {}),
+					...Object.keys(k.canonical_map || {})
+				].forEach((m) => {
+					const s = String(m || "").trim();
+					if (s) {
+						set.add(s);
+						set.add(s.toLowerCase());
+					}
+				});
+				byKey.set(k.key_id, set);
+			});
+			const staticInfo = collectProviderStaticModels(cfg);
+			const groupModelCount = (g) => {
+				const seen = /* @__PURE__ */ new Set();
+				catalogItems.forEach((item) => {
+					if (groupSupportsCatalogModel(g, item, byKey, staticInfo, keyCaps.length)) seen.add(String(item.label || item.raw || "").toLowerCase());
+				});
+				(staticInfo.global || []).forEach((m) => seen.add(m.toLowerCase()));
+				(g.static_models || []).forEach((m) => seen.add(String(m).toLowerCase()));
+				return seen.size;
+			};
 			const add = () => {
 				const n = groups.length + 1;
 				groups.push({
@@ -15291,6 +15806,11 @@
 					name: t("group.name") + " " + n,
 					weight: 1,
 					priority: 1,
+					alias_prefix: "",
+					alias_suffix: "",
+					hide_default: false,
+					disabled_models: [],
+					static_models: [],
 					key_ids: groups.length ? [] : keys.map((k) => k.key_id)
 				});
 			};
@@ -15317,33 +15837,79 @@
 					});
 					form.querySelector(".kg-chart").innerHTML = weighted && valid && groups.length > 1 ? `<div class="kg-bar">${groups.map((g, i) => `<i class="kg-${i % 6}" style="flex:${Number(g.weight)}"></i>`).join("")}</div>` : "";
 				};
+				const updateRulePreview = (i) => {
+					const previewEl = form.querySelector(`[data-rule-preview="${i}"]`);
+					const hideInput = form.querySelector(`[data-hide-default="${i}"]`);
+					const g = groups[i];
+					if (!g) return;
+					const p = String(g.alias_prefix || "").trim();
+					const s = String(g.alias_suffix || "").trim();
+					const hasRule = Boolean(p || s);
+					if (hideInput) {
+						hideInput.disabled = !hasRule;
+						if (!hasRule) {
+							hideInput.checked = false;
+							g.hide_default = false;
+						}
+					}
+					if (previewEl) previewEl.textContent = hasRule ? t("group.rule_preview", {
+						sample: sampleModel,
+						alias: `${p}${sampleModel}${s}`
+					}) : "";
+				};
 				form.innerHTML = `<div class="kg-tabs">${["priority", "weighted"].map((m) => `<button type="button" data-mode="${m}" aria-pressed="${mode === m}">${iconSvg(m === "priority" ? "layers" : "split-pie")}<span>${t("group." + m)}</span></button>`).join("")}</div>
+        <p class="kg-mode-hint">${escapeHtml(t(weighted ? "group.mode_hint_weighted" : "group.mode_hint_priority"))}</p>
         <div class="kg-chart"></div>
         ${groups.length ? `<div class="kg-edit kg-columns"><span>${t("group.name")}</span><span>${metricLabel}</span><span>${t(weighted ? "group.share" : "group.order")}</span></div>` : ""}
         ${groups.map((g, i) => {
 					const locked = cfg.group_aliases?.some((a) => a.group_id === g.id);
-					return `<div class="kg-edit">
-            <label class="kg-field">${groupDot(i)}<input data-name="${i}" required maxlength="32" aria-label="${t("group.name")}" value="${escapeHtml(g.name)}"></label>
-            <div class="kg-step">
-              <button type="button" data-step="-1" aria-label="${metricLabel} −1">−</button>
-              <input data-value="${i}" required type="number" inputmode="numeric" min="1" max="9999" aria-label="${metricLabel}" value="${Number(g[metric])}">
-              <button type="button" data-step="1" aria-label="${metricLabel} +1">+</button>
+					const count = groupModelCount(g);
+					const disCount = (g.disabled_models || []).length;
+					const staticCount = (g.static_models || []).length;
+					const hasAffix = Boolean(String(g.alias_prefix || "").trim() || String(g.alias_suffix || "").trim());
+					return `<div class="kg-group-card">
+            <div class="kg-edit">
+              <label class="kg-field">${groupDot(i)}<input data-name="${i}" required maxlength="32" aria-label="${t("group.name")}" value="${escapeHtml(g.name)}"></label>
+              <div class="kg-step">
+                <button type="button" data-step="-1" aria-label="${metricLabel} −1">−</button>
+                <input data-value="${i}" required type="number" inputmode="numeric" min="1" max="9999" aria-label="${metricLabel}" value="${Number(g[metric])}">
+                <button type="button" data-step="1" aria-label="${metricLabel} +1">+</button>
+              </div>
+              <span data-share ${g.key_ids.length ? "" : `data-unassigned="${escapeHtml(t("group.unassigned"))}"`}></span>
+              <button type="button" data-delete="${i}" ${locked ? "disabled" : ""} aria-label="${t("group.remove")}" title="${t(locked ? "group.locked" : "group.remove")}">${iconSvg("trash")}</button>
             </div>
-            <span data-share ${g.key_ids.length ? "" : `data-unassigned="${escapeHtml(t("group.unassigned"))}"`}></span>
-            <button type="button" data-delete="${i}" ${locked ? "disabled" : ""} aria-label="${t("group.remove")}" title="${t(locked ? "group.locked" : "group.remove")}">${iconSvg("trash")}</button></div>`;
+            <div class="kg-rule-row">
+              <span class="kg-group-stats">
+                <span class="kg-stat-pill">${escapeHtml(t("group.models_count", { count: fmtInt(count) }))}</span>
+                ${disCount ? `<span class="kg-stat-pill is-warn">${escapeHtml(t("group.disabled_badge", { count: fmtInt(disCount) }))}</span>` : ""}
+                ${staticCount ? `<span class="kg-stat-pill is-static">${escapeHtml(t("group.static_badge", { count: fmtInt(staticCount) }))}</span>` : ""}
+              </span>
+              <input class="kg-rule-input" data-prefix="${i}" maxlength="64" autocomplete="off" spellcheck="false"
+                aria-label="${escapeHtml(t("group.prefix"))}" placeholder="${escapeHtml(t("group.prefix_ph"))}" value="${escapeHtml(g.alias_prefix || "")}" />
+              <input class="kg-rule-input" data-suffix="${i}" maxlength="64" autocomplete="off" spellcheck="false"
+                aria-label="${escapeHtml(t("group.suffix"))}" placeholder="${escapeHtml(t("group.suffix_ph"))}" value="${escapeHtml(g.alias_suffix || "")}" />
+              <label class="kg-rule-hide" title="${escapeHtml(t("group.alias_only_tip"))}">
+                <span class="toggle-switch is-sm"><input type="checkbox" data-hide-default="${i}" ${g.hide_default ? "checked" : ""} ${hasAffix ? "" : "disabled"} /><span class="slider"></span></span>
+                <span>${escapeHtml(t("group.alias_only"))}</span>
+              </label>
+              <span class="kg-rule-preview" data-rule-preview="${i}"></span>
+            </div>
+          </div>`;
 				}).join("")}
         <button type="button" data-add>${iconSvg("plus")}<span>${t("group.add")}</span></button>
+        ${groups.length ? `<label class="kg-all-default-toggle"><span class="toggle-switch is-sm"><input type="checkbox" name="hideAllDefaults" ${hideAllDefaults ? "checked" : ""}><span class="slider"></span></span><span>${escapeHtml(t("group.hide_all_defaults"))}</span></label>` : ""}
         ${groups.length && keys.length ? `<div class="kg-members">
           <div class="kg-caption">${iconSvg("key-round")}${t("group.members")}<small>${keys.length}</small></div>
           ${keys.map((k, i) => {
 					const current = groups.find((g) => g.key_ids.includes(k.key_id)) || groups[0];
-					return `<label><span class="kg-index">#${escapeHtml(k.index)}</span><span class="mono">${escapeHtml(k.masked)}</span>
+					return `<label><span class="kg-index">${escapeHtml(requestKeyNumber(k.index) || `Key ${Number(k.index) + 1}`)}</span><span class="mono">${escapeHtml(k.masked)}</span>
             <span class="kg-field">${groupDot(groups.indexOf(current))}
             <select data-member="${i}">${groupOptions(groups, current.id)}</select>${iconSvg("chevron-right")}</span></label>`;
 				}).join("")}</div>` : ""}
         <div class="kg-buttons"><button type="button" data-cancel>${t("form.cancel")}</button>
         <button type="submit">${iconSvg("check")}<span>${t("group.save")}</span></button></div>`;
 				updateShares();
+				groups.forEach((_g, idx) => updateRulePreview(idx));
 				form.querySelectorAll("[data-step]").forEach((btn) => {
 					btn.onclick = () => {
 						const input = btn.parentElement.querySelector("input");
@@ -15390,6 +15956,20 @@
 						groups[target.dataset.value][metric] = Number(target.value);
 						updateShares();
 					}
+					if (target.hasAttribute("data-prefix")) {
+						const idx = Number(target.dataset.prefix);
+						groups[idx].alias_prefix = target.value.trim();
+						updateRulePreview(idx);
+					}
+					if (target.hasAttribute("data-suffix")) {
+						const idx = Number(target.dataset.suffix);
+						groups[idx].alias_suffix = target.value.trim();
+						updateRulePreview(idx);
+					}
+				};
+				form.onchange = ({ target }) => {
+					if (target.hasAttribute("data-hide-default")) groups[Number(target.dataset.hideDefault)].hide_default = Boolean(target.checked);
+					if (target.name === "hideAllDefaults") hideAllDefaults = Boolean(target.checked);
 				};
 			};
 			render();
@@ -15399,6 +15979,7 @@
 				if (await runConfigMutation(form, () => apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}/key-groups`, {
 					revision,
 					group_mode: mode,
+					hide_all_defaults: hideAllDefaults,
 					key_groups: groups
 				})) && form.isConnected) closeFormModal();
 			};
@@ -15452,7 +16033,9 @@
 			const configuredVariants = state.data.config?.models?.provider_model_variants?.[view.name] || {};
 			const modelItems = view.modelItems;
 			const legacyRouteRefs = Array.isArray(modelItems?.legacyRouteRefs) ? modelItems.legacyRouteRefs : [];
-			const staticModels = normalizeStaticModelIds(view.config.static_models);
+			const keyGroups = view.config?.key_groups || [];
+			const staticInfo = collectProviderStaticModels(view.config);
+			const staticModels = staticInfo.all;
 			const visibleItems = filteredProviderModelItems(modelItems);
 			const allItems = providerDrawerCatalogItems(view, visibleItems);
 			const largeCatalog = visibleItems.length > 24;
@@ -15502,7 +16085,7 @@
                 aria-label="${escapeHtml(t("prov.models.refresh"))}">${iconSvg("rotate")}</button>
             </div>
           </div>
-          <div class="provider-model-toolbar">
+          <div class="provider-model-toolbar${keyGroups.length ? " has-group-filter" : ""}">
             <input class="control provider-model-search" type="search"
               data-refresh-safe-control
               data-provider-model-search="${escapeHtml(view.name)}"
@@ -15514,6 +16097,12 @@
               <option value="enabled" ${modelFilters.status === "enabled" ? "selected" : ""}>${escapeHtml(t("prov.models.enabled"))}</option>
               <option value="disabled" ${modelFilters.status === "disabled" ? "selected" : ""}>${escapeHtml(t("prov.models.disabled"))}</option>
             </select>
+            ${keyGroups.length ? `
+              <select class="control provider-model-group-filter" data-refresh-safe-control data-provider-model-group-filter="${escapeHtml(view.name)}" aria-label="${escapeHtml(t("prov.models.filter_group"))}">
+                <option value="" ${!modelFilters.group ? "selected" : ""}>${escapeHtml(t("prov.models.all_groups"))}</option>
+                ${keyGroups.map((g) => `<option value="${escapeHtml(g.id)}" ${modelFilters.group === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
+              </select>
+            ` : ""}
             <button class="button small secondary icon-action provider-model-toolbar-action" type="button"
               data-provider-model-bulk="${escapeHtml(view.name)}"
               data-provider-model-bulk-action="disable"
@@ -15556,7 +16145,12 @@
           </div>
           ` : `
           <div class="model-chip-list provider-drawer-models" role="list" ${largeCatalog ? `aria-label="${escapeHtml(t("prov.models.visible_count", { count: fmtInt(allItems.length) }))}"` : ""}>
-            ${allItems.length ? allItems.slice(0, 100).map((item) => `
+            ${allItems.length ? allItems.slice(0, 100).map((item) => {
+				const chipTone = item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : item.manual ? "route-info" : "ok";
+				const chipIcon = item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : item.manual ? "arrow-right-left" : "check-circle";
+				const rawRename = !item.variant && item.raw && item.raw !== item.label;
+				const hasMeta = Boolean(item.groupNames?.length || item.groupSummary?.partialDisabled || item.groupSummary?.aliasCount || rawRename);
+				return `
               <span class="model-map-chip provider-model-chip ${item.disabled ? "is-disabled" : ""} ${item.pending ? "is-pending" : ""} ${item.manual ? "is-manual-map" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
                 <button class="model-chip-toggle" type="button"
                   data-provider-model-disable-provider="${escapeHtml(view.name)}"
@@ -15564,9 +16158,22 @@
                   data-provider-model-disable-next="${item.disabled ? "false" : "true"}"
                   title="${escapeHtml(`${item.disabled ? t("prov.models.stage_enable") : t("prov.models.stage_disable")} ${item.title}`)}"
                   aria-label="${escapeHtml(`${item.disabled ? t("prov.models.stage_enable") : t("prov.models.stage_disable")} ${item.label}${providerCatalogVariantAria(item)}`)}">
-                  <b>${escapeHtml(item.label)}</b>
-                  ${item.groupNames?.length ? `<small class="provider-model-group-count" title="${escapeHtml(item.groupNames.join(" · "))}">${iconSvg("layers")}<span>${escapeHtml(t("prov.models.group_count", { count: fmtInt(item.groupNames.length) }))}</span></small>` : ""}
-                  ${!item.variant && item.raw && item.raw !== item.label ? `<small>${escapeHtml(item.raw)}</small>` : ""}
+                  <span class="model-chip-head">
+                    <span class="model-chip-kind-icon tone-${chipTone}" aria-hidden="true">${iconSvg(chipIcon)}</span>
+                    <b>${escapeHtml(item.label)}</b>
+                  </span>
+                  ${hasMeta ? `<span class="model-chip-meta">
+                    ${item.groupNames?.length ? `<small class="provider-model-group-count" title="${escapeHtml(item.groupNames.join(" · "))}">${iconSvg("layers")}<span>${escapeHtml(t("prov.models.group_count", { count: fmtInt(item.groupNames.length) }))}</span></small>` : ""}
+                    ${item.groupSummary?.partialDisabled ? `<small class="provider-model-group-state is-partial" title="${escapeHtml(t("group.partial_enabled_tip", {
+					on: fmtInt(item.groupSummary.enabledGroups.length),
+					total: fmtInt(item.groupSummary.supportingGroups.length)
+				}))}">${escapeHtml(t("group.partial_enabled", {
+					on: fmtInt(item.groupSummary.enabledGroups.length),
+					total: fmtInt(item.groupSummary.supportingGroups.length)
+				}))}</small>` : ""}
+                    ${item.groupSummary?.aliasCount ? `<small class="provider-model-alias-badge" title="${escapeHtml(t("group.exposed_names_tip", { names: item.groupSummary.exposedNames.map((n) => n.id).join(", ") }))}">+${fmtInt(item.groupSummary.aliasCount)} ${escapeHtml(t("group.alias_short"))}</small>` : ""}
+                    ${rawRename ? `<small class="model-chip-raw-name">${escapeHtml(item.raw)}</small>` : ""}
+                  </span>` : ""}
                 </button>
                 ${item.pending ? `<span class="model-chip-pending-flag">${escapeHtml(t("prov.models.pending_short"))}</span>` : ""}
                 <button class="model-map-edit-button" type="button"
@@ -15578,7 +16185,8 @@
                   aria-label="${escapeHtml(t("prov.models.edit_mapping_for", { model: item.label }))}">${iconSvg("pencil")}</button>
                 ${item.variant ? `<span class="model-chip-variant-badge">${escapeHtml(t("prov.models.variant_count_short", { count: fmtInt(item.variantCount) }))}</span>` : item.static ? `<span class="model-chip-static-badge">${escapeHtml(t("prov.models.static_short"))}</span>` : ""}
               </span>
-            `).join("") + (allItems.length > 100 ? `<span class="muted provider-model-overflow-note" role="listitem">${escapeHtml(t("prov.models.more", { count: fmtInt(allItems.length - 100) }))}</span>` : "") : `<div class="empty pad-slim" role="listitem">${escapeHtml(t("prov.models.no_match"))}</div>`}
+            `;
+			}).join("") + (allItems.length > 100 ? `<span class="muted provider-model-overflow-note" role="listitem">${escapeHtml(t("prov.models.more", { count: fmtInt(allItems.length - 100) }))}</span>` : "") : `<div class="empty pad-slim" role="listitem">${escapeHtml(t("prov.models.no_match"))}</div>`}
           </div>
           `}
         </section>
@@ -15671,18 +16279,31 @@
             <form class="config-static-models-form" data-provider="${escapeHtml(view.name)}">
               ${staticModels.length ? `
                 <div class="model-chip-list static-model-chip-list">
-                  ${staticModels.slice(0, 100).map((model) => `
+                  ${staticModels.slice(0, 100).map((model) => {
+				const scope = keyGroups.length ? staticInfo.scopeOf(model) : null;
+				const scopeLabel = scope ? scope.isGlobal ? t("group.all_groups") : keyGroups.filter((g) => scope.groupIds.includes(g.id)).map((g) => g.name).join(" · ") || t("prov.models.static") : t("prov.models.static");
+				return `
                     <span class="model-map-chip static-model-chip">
-                      <b>${escapeHtml(model)}</b><small>${escapeHtml(t("prov.models.static"))}</small>
+                      <b>${escapeHtml(model)}</b><small>${escapeHtml(scopeLabel)}</small>
                       <button class="static-model-delete" type="button"
                         title="${escapeHtml(t("prov.models.remove_model", { model }))}"
                         aria-label="${escapeHtml(t("prov.models.remove_model", { model }))}"
                         data-delete-static-provider="${escapeHtml(view.name)}"
                         data-delete-static-model="${escapeHtml(model)}">${iconSvg("x")}</button>
                     </span>
-                  `).join("") + (staticModels.length > 100 ? `<span class="muted provider-model-overflow-note">${escapeHtml(t("prov.models.more", { count: fmtInt(staticModels.length - 100) }))}</span>` : "")}
+                  `;
+			}).join("") + (staticModels.length > 100 ? `<span class="muted provider-model-overflow-note">${escapeHtml(t("prov.models.more", { count: fmtInt(staticModels.length - 100) }))}</span>` : "")}
                 </div>
               ` : `<div class="empty pad-slim">${escapeHtml(t("prov.models.no_static"))}</div>`}
+              ${keyGroups.length ? `
+                <div class="kg-static-scope">
+                  <span class="kg-static-scope-label">${escapeHtml(t("group.static_scope"))}</span>
+                  <label class="kg-static-scope-opt"><span class="toggle-switch is-sm"><input type="checkbox" name="static_scope_all" checked /><span class="slider"></span></span><span>${escapeHtml(t("group.all_groups"))}</span></label>
+                  ${keyGroups.map((g, i) => `
+                    <label class="kg-static-scope-opt"><span class="toggle-switch is-sm"><input type="checkbox" name="static_scope_group" value="${escapeHtml(g.id)}" disabled /><span class="slider"></span></span><span class="kg-icon kg-color-${i % 6}" aria-hidden="true">${iconSvg("layers")}</span><span>${escapeHtml(g.name)}</span></label>
+                  `).join("")}
+                </div>
+              ` : ""}
               <div class="form-row">
                 <label for="static-models-${escapeHtml(view.name)}">${escapeHtml(t("prov.models.add_model_ids"))}</label>
                 <input id="static-models-${escapeHtml(view.name)}" name="static_models" type="text"
@@ -15746,11 +16367,19 @@
 			if (item.static) subParts.push(t("prov.models.static"));
 			return `
       <article class="provider-model-row ${item.disabled ? "is-off" : ""} ${item.pending ? "is-pending" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
-        <span class="provider-overview-state-dot ${item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : "ok"}" aria-hidden="true"></span>
+        <span class="provider-model-state-icon state-icon-badge tone-${item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : "ok"}" aria-hidden="true">${iconSvg(item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : "boxes")}</span>
         <div class="provider-model-row-main">
           <b class="mono">${escapeHtml(item.label)}</b>
           ${subParts.length ? `<small>${escapeHtml(subParts.join(" · "))}</small>` : ""}
           ${item.groupNames?.length ? `<small class="provider-model-group-count" title="${escapeHtml(item.groupNames.join(" · "))}">${iconSvg("layers")}<span>${escapeHtml(t("prov.models.group_count", { count: fmtInt(item.groupNames.length) }))}</span></small>` : ""}
+          ${item.groupSummary?.partialDisabled ? `<small class="provider-model-group-state is-partial" title="${escapeHtml(t("group.partial_enabled_tip", {
+				on: fmtInt(item.groupSummary.enabledGroups.length),
+				total: fmtInt(item.groupSummary.supportingGroups.length)
+			}))}">${escapeHtml(t("group.partial_enabled", {
+				on: fmtInt(item.groupSummary.enabledGroups.length),
+				total: fmtInt(item.groupSummary.supportingGroups.length)
+			}))}</small>` : ""}
+          ${item.groupSummary?.aliasCount ? `<small class="provider-model-alias-badge" title="${escapeHtml(t("group.exposed_names_tip", { names: item.groupSummary.exposedNames.map((n) => n.id).join(", ") }))}">+${fmtInt(item.groupSummary.aliasCount)} ${escapeHtml(t("group.alias_short"))}</small>` : ""}
         </div>
         ${item.pending ? badge(t("prov.models.pending_short"), "warn") : item.variant ? badge(t("prov.models.variant_count_short", { count: fmtInt(item.variantCount) }), "variant") : badge(item.disabled ? t("prov.models.disabled") : item.static ? t("prov.models.static") : t("prov.models.enabled"), item.disabled ? "off" : item.static ? "static" : "ok")}
         <div class="provider-model-row-ops">
@@ -16289,15 +16918,24 @@
 			const keyId = `key-${provider}-${key.index}`;
 			const proxy = proxyText(key.proxy);
 			const models = keyModelsText(key.models);
+			const keyInfo = resolveProviderKeyInfo(provider, {
+				keyId: key.key_id,
+				keyIndex: key.index,
+				keyMasked: key.masked
+			});
+			const keyNumber = keyInfo.keyNumber || requestKeyNumber(key.index) || `Key ${Number(key.index) + 1}`;
 			const overrideCur = proxy || models ? [proxy || t("prov.key_inherit_proxy"), models].filter(Boolean).join(" · ") : t("prov.key_overrides_none");
-			const dotTone = tone === "ok" ? "ok" : tone;
 			const openAttr = state.providerKeyOverridesOpen?.has(keyId) ? " open" : "";
 			return `
       <article class="provider-key-card" data-key="${escapeHtml(keyId)}" data-key-total="${escapeHtml(totalKeys)}" role="listitem">
         <div class="key-card-head">
-          <span class="provider-overview-state-dot ${escapeHtml(dotTone)}" aria-hidden="true"></span>
+          ${stateIconBadge(available ? "key-round" : key.runtime_enabled ? "clock" : "power-off", tone, "key-card-state-icon")}
+          <span class="key-card-index mono">${escapeHtml(keyNumber)}</span>
           <span class="key-card-name mono" title="${escapeHtml(key.key_id || "")}">${escapeHtml(key.masked || key.key_id || "-")}</span>
-          <span class="key-card-index mono">#${escapeHtml(key.index)}</span>
+          ${keyInfo.hasGroups ? keyGroupPill(keyInfo.groupName || t("group.unassigned_badge"), keyInfo.groupIndex, {
+				provider,
+				unassigned: !keyInfo.groupName
+			}) : ""}
           ${badge(available ? t("prov.key_available") : key.runtime_enabled ? t("prov.key_cooldown_label") : t("prov.key_disabled_label"), tone)}
           <div class="key-card-ops">
             <button class="button secondary icon-action key-op-btn" type="button" data-action-path="/providers/${encodeURIComponent(provider)}/keys/${encodeURIComponent(key.index)}/${key.runtime_enabled ? "disable" : "enable"}" title="${escapeHtml(t(key.runtime_enabled ? "prov.disable_key" : "prov.enable_key"))}" aria-label="${escapeHtml(t(key.runtime_enabled ? "prov.disable_key" : "prov.enable_key"))}">${iconSvg(key.runtime_enabled ? "power-off" : "power")}</button>
@@ -16396,6 +17034,41 @@
 		}
 		function refreshSpinner() {
 			return `<span class="refresh-spinner" aria-hidden="true">${iconSvg("rotate")}</span>`;
+		}
+		function stateIconBadge(icon, tone = "neutral", extraClass = "") {
+			return `<span class="state-icon-badge ${extraClass ? `${extraClass} ` : ""}tone-${escapeHtml(tone)}" aria-hidden="true">${iconSvg(icon)}</span>`;
+		}
+		function resolveProviderKeyInfo(provider, { keyId = "", keyIndex = null, keyMasked = "", fallbackGroupName = "" } = {}) {
+			const cfg = state.data.config?.providers?.[provider] || {};
+			const keys = Array.isArray(cfg.keys) ? cfg.keys : [];
+			const groups = Array.isArray(cfg.key_groups) ? cfg.key_groups : [];
+			const targetId = String(keyId || "").trim();
+			const targetMask = String(keyMasked || "").trim();
+			const numericIndex = keyIndex !== null && keyIndex !== void 0 && keyIndex !== "" && Number.isInteger(Number(keyIndex)) && Number(keyIndex) >= 0 ? Number(keyIndex) : null;
+			let cfgKey = targetId ? keys.find((k) => String(k?.key_id || "") === targetId) : null;
+			if (!cfgKey && numericIndex !== null) cfgKey = keys.find((k, idx) => Number(k?.index ?? idx) === numericIndex) || keys[numericIndex] || null;
+			if (!cfgKey && targetMask) cfgKey = keys.find((k) => String(k?.masked || "") === targetMask) || null;
+			const resolvedKeyId = targetId || String(cfgKey?.key_id || "").trim();
+			const resolvedIndex = numericIndex !== null ? numericIndex : cfgKey && Number.isInteger(Number(cfgKey.index)) ? Number(cfgKey.index) : null;
+			const resolvedMasked = targetMask || String(cfgKey?.masked || "").trim();
+			let groupIndex = resolvedKeyId ? groups.findIndex((g) => Array.isArray(g?.key_ids) && g.key_ids.includes(resolvedKeyId)) : -1;
+			if (groupIndex < 0 && fallbackGroupName) groupIndex = groups.findIndex((g) => String(g?.name || "") === String(fallbackGroupName));
+			const matchedGroup = groupIndex >= 0 ? groups[groupIndex] : null;
+			return {
+				keyNumber: requestKeyNumber(resolvedIndex),
+				masked: resolvedMasked,
+				groupName: matchedGroup ? String(matchedGroup.name || "") : String(fallbackGroupName || ""),
+				groupIndex,
+				hasGroups: groups.length > 0
+			};
+		}
+		function keyGroupPill(groupName, groupIndex = -1, { compact = false, provider = "", unassigned = false } = {}) {
+			const label = String(groupName || "").trim();
+			if (!label) return "";
+			const classes = `kg-pill ${!unassigned && Number.isInteger(groupIndex) && groupIndex >= 0 ? `kg-tint-${groupIndex % 6}` : "is-neutral"}${compact ? " is-compact" : ""}${provider ? " key-card-group" : ""}`;
+			const inner = `${iconSvg("layers")}<span>${escapeHtml(label)}</span>`;
+			if (provider) return `<button type="button" class="${classes}" data-edit-groups="${escapeHtml(provider)}" title="${escapeHtml(t("group.click_to_manage"))}">${inner}</button>`;
+			return `<span class="${classes}" title="${escapeHtml(label)}">${inner}</span>`;
 		}
 		var boundActionButtons = /* @__PURE__ */ new WeakSet();
 		function bindActionButtons(root) {
@@ -16563,6 +17236,12 @@
 			const capability = providerModelItemsCapability(provider);
 			const keys = Array.isArray(capability?.keys) ? capability.keys : [];
 			const maskedById = modelMapKeyOwnerMaskedLookup(provider);
+			const groupByKeyId = {};
+			(state.data.config?.providers?.[provider]?.key_groups || []).forEach((g) => {
+				(Array.isArray(g?.key_ids) ? g.key_ids : []).forEach((kid) => {
+					if (kid && !groupByKeyId[kid]) groupByKeyId[kid] = String(g.name || "");
+				});
+			});
 			const raw = String(rawModel || "").trim();
 			const canonical = String(canonicalModel || "").trim();
 			const owners = [];
@@ -16579,7 +17258,8 @@
 					key_index: Number(entry.key_index || 0),
 					key_id: keyId,
 					masked,
-					status: String(entry.status || "")
+					status: String(entry.status || ""),
+					groupName: groupByKeyId[keyId] || ""
 				});
 			});
 			owners.sort((a, b) => a.key_index - b.key_index);
@@ -16596,9 +17276,16 @@
       ${keyOwnerInfo.owners.map((owner) => `
         <button type="button" class="model-map-key-chip" data-model-map-key-chip="${escapeHtml(owner.key_index)}"
           aria-pressed="false"
-          title="${escapeHtml(`${t("modal.key_owner_title")} · ${owner.masked} · ${owner.status}`)}">
-          <span class="mono">#${escapeHtml(owner.key_index)}</span>
+          title="${escapeHtml([
+				t("modal.key_owner_title"),
+				`Key ${Number(owner.key_index) + 1}`,
+				owner.masked,
+				owner.groupName,
+				owner.status
+			].filter(Boolean).join(" · "))}">
+          <span class="mono">Key ${escapeHtml(Number(owner.key_index) + 1)}</span>
           <small>${escapeHtml(owner.masked)}</small>
+          ${owner.groupName ? `<em class="model-map-key-chip-group">${escapeHtml(owner.groupName)}</em>` : ""}
         </button>
       `).join("")}
     </div>`;
@@ -16689,6 +17376,33 @@
 				onError: (err) => setNotice(t("notice.failed", { error: err.message }), "bad")
 			});
 		}
+		async function updateProviderStaticModelsScoped(provider, { providerStaticModels = void 0, groupStaticModels = void 0 } = {}, owner = null, { removedModel = "", renamed = null, cleared = false } = {}) {
+			if (!provider) return false;
+			const payload = { revision: state.data.config?.revision };
+			if (providerStaticModels !== void 0) payload.provider_static_models = providerStaticModels;
+			if (groupStaticModels !== void 0) payload.group_static_models = groupStaticModels;
+			return runOptimisticConfigAction(owner, () => apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}/static-models`, payload), {
+				resourceKey: `provider-static-models:${provider}`,
+				apply: (config) => {
+					const providerConfig = (config.providers || {})[provider];
+					if (!providerConfig) return;
+					if (providerStaticModels !== void 0) providerConfig.static_models = [...providerStaticModels];
+					if (groupStaticModels !== void 0 && Array.isArray(providerConfig.key_groups)) providerConfig.key_groups.forEach((g) => {
+						if (Object.prototype.hasOwnProperty.call(groupStaticModels, g.id)) g.static_models = [...groupStaticModels[g.id]];
+					});
+				}
+			}, {
+				onSuccess: () => setNotice(cleared ? t("notice.static_models_cleared", { provider }) : removedModel ? t("notice.static_model_removed", {
+					model: removedModel,
+					provider
+				}) : renamed ? t("notice.static_model_renamed", {
+					from: renamed.from,
+					to: renamed.to,
+					provider
+				}) : t("notice.static_models_saved", { provider }), "ok"),
+				onError: (err) => setNotice(t("notice.failed", { error: err.message }), "bad")
+			});
+		}
 		function openProviderVariantGroupModal({ provider, item }) {
 			if (!provider || !item) return;
 			const members = Array.isArray(item.variants) ? item.variants : [];
@@ -16700,7 +17414,7 @@
         <form class="model-map-form model-map-variant-group" data-provider-model-map-form>
           ${providerModelKindStrip("variant", item)}
           <label class="model-map-field">
-            <span>${escapeHtml(t(groupFields ? "group.default" : "prov.models.client_model"))}</span>
+            <span>${escapeHtml(t(state.data.config?.providers?.[provider]?.key_groups?.length ? "group.default" : "prov.models.client_model"))}</span>
             <input name="model" value="${escapeHtml(item.label)}" autocomplete="off" spellcheck="false" />
           </label>
           <fieldset class="model-map-members">
@@ -16771,7 +17485,15 @@
 		}
 		function openProviderStaticModelModal({ provider, item }) {
 			if (!provider || !item) return;
-			const existing = normalizeStaticModelIds(state.data.config?.providers?.[provider]?.static_models);
+			const pcfg = state.data.config?.providers?.[provider] || {};
+			const keyGroups = pcfg.key_groups || [];
+			const staticInfo = collectProviderStaticModels(pcfg);
+			const existingGlobal = staticInfo.global;
+			const scope = staticInfo.scopeOf(item.label);
+			const initAll = !keyGroups.length || scope.isGlobal || !scope.groupIds.length;
+			const initGroupIds = new Set(scope.groupIds);
+			const keyOwnerInfo = modelMapKeyOwners(provider, item.label, item.label);
+			const groupFields = keyGroups.length ? groupAliasFields(provider, item.label, keyOwnerInfo, item.label) : "";
 			openFormModal({
 				title: t("prov.models.edit_static_model"),
 				subtitle: provider,
@@ -16782,9 +17504,19 @@
             <span>${escapeHtml(t("prov.models.client_model"))}</span>
             <input name="model" value="${escapeHtml(item.label)}" autocomplete="off" spellcheck="false" />
           </label>
+          ${keyGroups.length ? `
+            <div class="kg-static-scope">
+              <span class="kg-static-scope-label">${escapeHtml(t("group.static_scope"))}</span>
+              <label class="kg-static-scope-opt"><span class="toggle-switch is-sm"><input type="checkbox" name="staticScopeAll" ${initAll ? "checked" : ""} /><span class="slider"></span></span><span>${escapeHtml(t("group.all_groups"))}</span></label>
+              ${keyGroups.map((g, i) => `
+                <label class="kg-static-scope-opt"><span class="toggle-switch is-sm"><input type="checkbox" name="staticScopeGroup" value="${escapeHtml(g.id)}" ${initGroupIds.has(g.id) ? "checked" : ""} ${initAll ? "disabled" : ""} /><span class="slider"></span></span>${groupDot(i)}<span>${escapeHtml(g.name)}</span></label>
+              `).join("")}
+            </div>
+          ` : ""}
+          ${groupFields}
           <div class="model-map-raw-line">
             <span>${escapeHtml(t("prov.models.static_list"))}</span>
-            <code>${escapeHtml(existing.join(", "))}</code>
+            <code>${escapeHtml(staticInfo.all.join(", "))}</code>
           </div>
           <div class="model-map-clash-warning" data-model-map-clash hidden></div>
           <div class="model-map-actions">
@@ -16802,6 +17534,67 @@
 			form.elements.model?.select();
 			form.querySelector("[data-model-map-cancel]")?.addEventListener("click", closeFormModal);
 			const clashBox = form.querySelector("[data-model-map-clash]");
+			const scopeAllBox = form.querySelector("input[name=\"staticScopeAll\"]");
+			const scopeGroupBoxes = [...form.querySelectorAll("input[name=\"staticScopeGroup\"]")];
+			scopeAllBox?.addEventListener("change", () => {
+				scopeGroupBoxes.forEach((box) => {
+					box.disabled = scopeAllBox.checked;
+				});
+			});
+			const aliasInputs = [...form.querySelectorAll("[data-group-alias]")];
+			const groupEnabledInputs = [...form.querySelectorAll("[data-group-enabled]")];
+			const showDefault = form.elements.showDefault;
+			const preview = form.querySelector(".kg-preview");
+			const routingBar = form.querySelector("[data-kg-model-routing]");
+			const renderStaticGroupPreview = () => {
+				if (!preview && !routingBar) return;
+				const name = String(form.elements.model?.value || "").trim() || item.label;
+				const draftGroups = keyGroups.map((g) => {
+					const disabledCopy = (g.disabled_models || []).filter((m) => String(m || "").toLowerCase() !== item.label.toLowerCase());
+					const enabledInput = groupEnabledInputs.find((el) => el.dataset.groupEnabled === g.id);
+					if (enabledInput && !enabledInput.checked) disabledCopy.push(name);
+					const targetScopeAll = !scopeAllBox || scopeAllBox.checked;
+					const targetGroupIds = scopeGroupBoxes.filter((el) => el.checked).map((el) => el.value);
+					const staticCopy = (g.static_models || []).filter((m) => String(m || "").toLowerCase() !== item.label.toLowerCase());
+					if (!targetScopeAll && targetGroupIds.includes(g.id)) staticCopy.push(name);
+					return {
+						...g,
+						disabled_models: disabledCopy,
+						static_models: staticCopy
+					};
+				});
+				const draftAliases = aliasInputs.filter((f) => f.value.trim()).map((f) => ({
+					raw_model: name,
+					group_id: f.dataset.groupAlias,
+					alias: f.value.trim()
+				}));
+				const sum = computeModelGroupSummary({
+					...pcfg,
+					static_models: !scopeAllBox || scopeAllBox.checked ? [name] : [],
+					key_groups: draftGroups,
+					group_aliases: draftAliases,
+					hidden_defaults: showDefault && !showDefault.checked ? [name] : []
+				}, {
+					label: name,
+					raw: name
+				}, /* @__PURE__ */ new Map(), 0);
+				if (routingBar && sum) {
+					const active = sum.defaultServers || [];
+					routingBar.innerHTML = `<span class="kg-model-routing-title">${escapeHtml(t("group.model_routing"))}</span>` + (active.length ? active.map((r) => `<span class="kg-model-routing-item">${groupDot(r.colorIndex)}<span>${escapeHtml(r.name)}</span><b>${sum.mode === "weighted" ? `${r.sharePct}%` : `#${r.rank}`}</b></span>`).join("") : `<span class="muted">${escapeHtml(t("group.no_active_groups"))}</span>`);
+				}
+				if (preview && sum) {
+					const rows = sum.exposedNames.map((n) => [n.id, n.source === "default" ? t("group.auto") : `${n.groupName}${n.source === "rule" ? ` · ${t("group.rule_tag")}` : ""}`]);
+					const anyGroupEnabled = !groupEnabledInputs.length || groupEnabledInputs.some((el) => el.checked);
+					if (showDefault) showDefault.setCustomValidity(rows.length || !anyGroupEnabled ? "" : t("group.required"));
+					preview.innerHTML = rows.map(([id, label]) => `<button type="button" data-copy-alias="${escapeHtml(id)}" title="${escapeHtml(t("modal.copy_alias"))}">
+            <b>${escapeHtml(id)}</b><span>→ ${escapeHtml(label)}</span>${iconSvg("copy")}</button>`).join("");
+				}
+			};
+			if (keyGroups.length) {
+				form.addEventListener("input", renderStaticGroupPreview);
+				form.addEventListener("change", renderStaticGroupPreview);
+				renderStaticGroupPreview();
+			}
 			let inFlight = false;
 			const write = async (models, notice) => {
 				if (inFlight) return;
@@ -16812,37 +17605,120 @@
 					inFlight = false;
 				}
 			};
-			form.querySelector("[data-model-map-remove]")?.addEventListener("click", () => {
-				write(planStaticModelSave({
-					existing,
-					model: item.label,
-					remove: true
-				}).models, { removedModel: item.label });
+			form.querySelector("[data-model-map-remove]")?.addEventListener("click", async () => {
+				if (inFlight) return;
+				if (!keyGroups.length) {
+					write(planStaticModelSave({
+						existing: existingGlobal,
+						model: item.label,
+						remove: true
+					}).models, { removedModel: item.label });
+					return;
+				}
+				inFlight = true;
+				try {
+					const nextGlobal = existingGlobal.filter((m) => m !== item.label);
+					const groupStaticModels = {};
+					keyGroups.forEach((g) => {
+						const list = normalizeStaticModelIds(g.static_models || []);
+						if (list.includes(item.label)) groupStaticModels[g.id] = list.filter((m) => m !== item.label);
+					});
+					if (await updateProviderStaticModelsScoped(provider, {
+						providerStaticModels: nextGlobal,
+						groupStaticModels
+					}, form, { removedModel: item.label })) closeFormModal();
+				} finally {
+					inFlight = false;
+				}
 			});
 			form.addEventListener("submit", async (event) => {
 				event.preventDefault();
 				if (inFlight) return;
-				const nextModel = String(form.elements.model?.value || "").trim();
-				const plan = planStaticModelSave({
-					existing,
-					model: item.label,
-					nextModel
-				});
-				if (plan.clash) {
+				const nextModel = String(form.elements.model?.value || "").trim() || item.label;
+				if (!keyGroups.length) {
+					const plan = planStaticModelSave({
+						existing: existingGlobal,
+						model: item.label,
+						nextModel
+					});
+					if (plan.clash) {
+						if (clashBox) {
+							clashBox.innerHTML = `${iconSvg("alert")}<div><strong>${escapeHtml(t("modal.static_clash_title"))}</strong><small>${escapeHtml(t("modal.static_clash_msg", { id: plan.clash.id }))}</small></div>`;
+							clashBox.hidden = false;
+						}
+						return;
+					}
+					if (!plan.renamed) {
+						closeFormModal();
+						return;
+					}
+					write(plan.models, { renamed: {
+						from: item.label,
+						to: nextModel
+					} });
+					return;
+				}
+				const targetAll = !scopeAllBox || scopeAllBox.checked;
+				const selectedGroupIds = targetAll ? [] : scopeGroupBoxes.filter((el) => el.checked).map((el) => el.value);
+				if (!targetAll && !selectedGroupIds.length) {
+					setNotice(t("group.static_scope_required"), "bad");
+					return;
+				}
+				const renamed = nextModel.toLowerCase() !== item.label.toLowerCase();
+				if (renamed && staticInfo.all.some((m) => m.toLowerCase() === nextModel.toLowerCase() && m.toLowerCase() !== item.label.toLowerCase())) {
 					if (clashBox) {
-						clashBox.innerHTML = `${iconSvg("alert")}<div><strong>${escapeHtml(t("modal.static_clash_title"))}</strong><small>${escapeHtml(t("modal.static_clash_msg", { id: plan.clash.id }))}</small></div>`;
+						clashBox.innerHTML = `${iconSvg("alert")}<div><strong>${escapeHtml(t("modal.static_clash_title"))}</strong><small>${escapeHtml(t("modal.static_clash_msg", { id: nextModel }))}</small></div>`;
 						clashBox.hidden = false;
 					}
 					return;
 				}
-				if (!plan.renamed) {
+				const scopeChanged = targetAll !== initAll || !targetAll && (selectedGroupIds.length !== initGroupIds.size || selectedGroupIds.some((id) => !initGroupIds.has(id)));
+				const aliasesChanged = showDefault && showDefault.checked !== showDefault.defaultChecked || aliasInputs.some((field) => field.value.trim() !== field.defaultValue);
+				const groupDisabledChanged = groupEnabledInputs.some((el) => el.checked !== el.defaultChecked);
+				if (!renamed && !scopeChanged && !aliasesChanged && !groupDisabledChanged) {
 					closeFormModal();
 					return;
 				}
-				write(plan.models, { renamed: {
-					from: item.label,
-					to: nextModel
-				} });
+				inFlight = true;
+				try {
+					if (renamed || scopeChanged) {
+						const withoutOldGlobal = existingGlobal.filter((m) => m.toLowerCase() !== item.label.toLowerCase());
+						const nextGlobal = targetAll ? [...withoutOldGlobal, nextModel] : withoutOldGlobal;
+						const groupStaticModels = {};
+						keyGroups.forEach((g) => {
+							const cleaned = normalizeStaticModelIds(g.static_models || []).filter((m) => m.toLowerCase() !== item.label.toLowerCase());
+							if (!targetAll && selectedGroupIds.includes(g.id)) cleaned.push(nextModel);
+							groupStaticModels[g.id] = cleaned;
+						});
+						if (!await updateProviderStaticModelsScoped(provider, {
+							providerStaticModels: nextGlobal,
+							groupStaticModels
+						}, form, renamed ? { renamed: {
+							from: item.label,
+							to: nextModel
+						} } : {})) return;
+					}
+					if (aliasesChanged || groupDisabledChanged) {
+						const groupDisabled = {};
+						groupEnabledInputs.forEach((el) => {
+							groupDisabled[el.dataset.groupEnabled] = !el.checked;
+						});
+						const aliases = aliasInputs.filter((f) => f.value.trim()).map((f) => ({
+							group_id: f.dataset.groupAlias,
+							alias: f.value.trim()
+						}));
+						if (!await updateProviderModelMapping(provider, "", nextModel, "", {
+							revision: state.data.config?.revision,
+							group_aliases: aliases,
+							group_disabled: groupDisabled,
+							hide_default: showDefault ? !showDefault.checked : false,
+							aliases_only: true
+						})) return;
+					}
+					closeFormModal();
+				} finally {
+					inFlight = false;
+				}
 			});
 		}
 		function providerModelKindTone(kind) {
@@ -16867,21 +17743,39 @@
       </div>
     `;
 		}
-		function groupAliasFields(provider, rawModel, owners) {
+		function groupAliasFields(provider, rawModel, owners, canonicalModel = rawModel) {
 			const config = state.data.config?.providers?.[provider];
 			const saved = (config?.group_aliases || []).filter((row) => row.raw_model === rawModel);
+			const rawLower = String(rawModel || "").trim().toLowerCase();
+			const canon = String(canonicalModel || rawModel || "").trim();
+			const canonLower = canon.toLowerCase();
+			const globalStatic = new Set((Array.isArray(config?.static_models) ? config.static_models : []).map((m) => String(typeof m === "object" && m ? m.id || "" : m || "").trim().toLowerCase()).filter(Boolean));
 			const rows = (config?.key_groups || []).map((group, i) => {
 				const alias = saved.find((row) => row.group_id === group.id)?.alias || "";
-				const supported = group.key_ids.some((id) => !owners.keyCatalogCount || owners.owners.some((k) => k.key_id === id));
-				if (!supported && !alias) return "";
-				return `<label class="kg-alias"><span>${groupDot(i)}${escapeHtml(group.name)}</span>
+				const groupStatic = new Set((Array.isArray(group.static_models) ? group.static_models : []).map((m) => String(typeof m === "object" && m ? m.id || "" : m || "").trim().toLowerCase()).filter(Boolean));
+				const supported = globalStatic.has(rawLower) || globalStatic.has(canonLower) || groupStatic.has(rawLower) || groupStatic.has(canonLower) || group.key_ids.some((id) => !owners.keyCatalogCount || owners.owners.some((k) => k.key_id === id));
+				const disabledSet = new Set((Array.isArray(group.disabled_models) ? group.disabled_models : []).map((m) => String(m || "").trim().toLowerCase()).filter(Boolean));
+				const disabledInGroup = disabledSet.has(rawLower) || canonLower && disabledSet.has(canonLower);
+				if (!supported && !alias && !disabledInGroup) return "";
+				const prefix = String(group.alias_prefix || "").trim();
+				const suffix = String(group.alias_suffix || "").trim();
+				const ruleHint = (prefix || suffix) && canon ? `${prefix}${canon}${suffix}` : "";
+				const ph = ruleHint ? t("group.rule_auto", { alias: ruleHint }) : t("group.alias");
+				return `<div class="kg-alias">
+        <span class="kg-alias-label">${groupDot(i)}<span>${escapeHtml(group.name)}</span>${group.hide_default ? `<em class="kg-alias-flag">${escapeHtml(t("group.alias_only"))}</em>` : ""}${!supported ? `<em class="kg-alias-flag is-muted">${escapeHtml(t("group.unsupported_short"))}</em>` : ""}</span>
+        <label class="kg-group-switch" title="${escapeHtml(t("group.enable_in_group", { group: group.name }))}">
+          <span class="toggle-switch is-sm"><input type="checkbox" data-group-enabled="${escapeHtml(group.id)}" ${disabledInGroup ? "" : "checked"} aria-label="${escapeHtml(t("group.enable_in_group", { group: group.name }))}" /><span class="slider"></span></span>
+        </label>
         <input class="control" data-group-alias="${escapeHtml(group.id)}" data-live="${supported}"
-          autocomplete="off" spellcheck="false" maxlength="128" placeholder="${t("group.alias")}" value="${escapeHtml(alias)}" /></label>`;
+          autocomplete="off" spellcheck="false" maxlength="128" placeholder="${escapeHtml(ph)}" value="${escapeHtml(alias)}" ${disabledInGroup ? "disabled" : ""} />
+      </div>`;
 			}).join("");
 			if (!rows) return "";
-			return `<section class="kg-aliases">${rows}
-      <div class="kg-default"><code>/v1/models</code><label><input type="checkbox" name="showDefault"
-        ${config.hidden_defaults?.includes(rawModel) ? "" : "checked"}>${t("group.showDefault")}</label></div>
+			return `<section class="kg-aliases">
+      <div class="kg-model-routing" data-kg-model-routing></div>
+      ${rows}
+      <div class="kg-default"><code>/v1/models</code><label class="kg-toggle-label"><span class="toggle-switch is-sm"><input type="checkbox" name="showDefault"
+        ${config.hidden_defaults?.includes(rawModel) ? "" : "checked"}><span class="slider"></span></span><span>${t("group.showDefault")}</span></label></div>
       <div class="kg-preview" aria-live="polite"></div>
     </section>`;
 		}
@@ -16889,7 +17783,7 @@
 			if (!provider || !oldModel || !rawModel) return;
 			const kind = item ? providerCatalogEditKind(item) : isManual ? "renamed" : "discovered";
 			const keyOwnerInfo = modelMapKeyOwners(provider, rawModel, oldModel);
-			const groupFields = groupAliasFields(provider, rawModel, keyOwnerInfo);
+			const groupFields = groupAliasFields(provider, rawModel, keyOwnerInfo, oldModel);
 			const revision = state.data.config?.revision;
 			openFormModal({
 				title: t("modal.edit_mapping_title"),
@@ -16936,29 +17830,100 @@
 			form.elements.model?.select();
 			form.querySelector("[data-model-map-cancel]")?.addEventListener("click", closeFormModal);
 			const aliasInputs = [...form.querySelectorAll("[data-group-alias]")];
+			const groupEnabledInputs = [...form.querySelectorAll("[data-group-enabled]")];
 			const showDefault = form.elements.showDefault;
 			const readAliases = () => aliasInputs.filter((field) => field.value.trim()).map((field) => ({
 				group_id: field.dataset.groupAlias,
 				alias: field.value.trim()
 			}));
+			const readGroupDisabled = () => {
+				const out = {};
+				groupEnabledInputs.forEach((input) => {
+					out[input.dataset.groupEnabled] = !input.checked;
+				});
+				return out;
+			};
 			const preview = form.querySelector(".kg-preview");
+			const routingBar = form.querySelector("[data-kg-model-routing]");
+			const pcfg = state.data.config?.providers?.[provider] || {};
+			const capability = providerModelItemsCapability(provider);
+			const keyCaps = Array.isArray(capability?.keys) ? capability.keys : [];
+			const byKey = /* @__PURE__ */ new Map();
+			keyCaps.forEach((k) => {
+				if (!k || !k.key_id || k.status && k.status !== "ok" && k.status !== "stale") return;
+				const set = /* @__PURE__ */ new Set();
+				[
+					...k.models || [],
+					...Object.values(k.canonical_map || {}),
+					...Object.keys(k.canonical_map || {})
+				].forEach((m) => {
+					const s = String(m || "").trim();
+					if (s) {
+						set.add(s);
+						set.add(s.toLowerCase());
+					}
+				});
+				byKey.set(k.key_id, set);
+			});
 			const renderAliases = () => {
-				if (!preview) return;
+				groupEnabledInputs.forEach((box) => {
+					const aliasEl = form.querySelector(`[data-group-alias="${CSS.escape(box.dataset.groupEnabled)}"]`);
+					if (aliasEl) aliasEl.disabled = !box.checked;
+				});
+				if (!preview && !routingBar) return;
 				const name = form.elements.model.value.trim() || rawModel;
 				const names = new Set([name, rawModel]);
-				const rows = showDefault.checked ? [[name, t("group.auto")]] : [];
 				aliasInputs.forEach((field) => {
 					const value = field.value.trim();
-					field.setCustomValidity(value && names.has(value) ? t("group.duplicate") : "");
-					if (!value) return;
-					names.add(value);
-					if (field.dataset.live === "true") rows.push([value, field.previousElementSibling.textContent.trim()]);
+					const enabledEl = groupEnabledInputs.find((el) => el.dataset.groupEnabled === field.dataset.groupAlias);
+					const active = !enabledEl || enabledEl.checked;
+					field.setCustomValidity(active && value && names.has(value) ? t("group.duplicate") : "");
+					if (active && value) names.add(value);
 				});
-				showDefault.setCustomValidity(rows.length ? "" : t("group.required"));
-				preview.innerHTML = rows.map(([id, label]) => `<button type="button" data-copy-alias="${escapeHtml(id)}" title="${escapeHtml(t("modal.copy_alias"))}">
-          <b>${escapeHtml(id)}</b><span>→ ${escapeHtml(label)}</span>${iconSvg("copy")}</button>`).join("");
+				const draftGroups = (pcfg.key_groups || []).map((g) => {
+					const disabledCopy = (g.disabled_models || []).filter((m) => String(m || "").toLowerCase() !== rawModel.toLowerCase() && String(m || "").toLowerCase() !== oldModel.toLowerCase());
+					const enabledEl = groupEnabledInputs.find((el) => el.dataset.groupEnabled === g.id);
+					if (enabledEl && !enabledEl.checked) disabledCopy.push(rawModel);
+					return {
+						...g,
+						disabled_models: disabledCopy
+					};
+				});
+				const summary = computeModelGroupSummary({
+					...pcfg,
+					key_groups: draftGroups,
+					group_aliases: readAliases().map((r) => ({
+						...r,
+						raw_model: rawModel
+					})),
+					hidden_defaults: showDefault && !showDefault.checked ? [rawModel] : []
+				}, {
+					label: name,
+					raw: rawModel
+				}, byKey, keyCaps.length);
+				if (routingBar && summary) {
+					const active = summary.defaultServers || [];
+					routingBar.innerHTML = `<span class="kg-model-routing-title">${escapeHtml(t("group.model_routing"))}</span>` + (active.length ? active.map((r) => `<span class="kg-model-routing-item">${groupDot(r.colorIndex)}<span>${escapeHtml(r.name)}</span><b>${summary.mode === "weighted" ? `${r.sharePct}%` : `#${r.rank}`}</b></span>`).join("") : `<span class="muted">${escapeHtml(t("group.no_active_groups"))}</span>`);
+				}
+				if (preview && summary) {
+					aliasInputs.forEach((field) => {
+						const row = summary.groupRows.find((r) => r.id === field.dataset.groupAlias);
+						if (!row) return;
+						const prefix = String(pcfg.key_groups?.find((g) => g.id === row.id)?.alias_prefix || "").trim();
+						const suffix = String(pcfg.key_groups?.find((g) => g.id === row.id)?.alias_suffix || "").trim();
+						const ruleHint = prefix || suffix ? `${prefix}${name}${suffix}` : "";
+						field.placeholder = ruleHint ? t("group.rule_auto", { alias: ruleHint }) : t("group.alias");
+					});
+					const rows = summary.exposedNames.map((n) => [n.id, n.source === "default" ? t("group.auto") : `${n.groupName}${n.source === "rule" ? ` · ${t("group.rule_tag")}` : ""}`]);
+					const conflictNotes = summary.groupRows.filter((r) => r.ruleCollision && !r.disabledInGroup && r.supported).map((r) => `<div class="kg-preview-warn">${iconSvg("alert")}<span>${escapeHtml(r.ruleRaw)} · ${escapeHtml(t("group.rule_conflict"))}</span></div>`).join("");
+					const anyGroupEnabled = !groupEnabledInputs.length || groupEnabledInputs.some((el) => el.checked);
+					if (showDefault) showDefault.setCustomValidity(rows.length || !anyGroupEnabled ? "" : t("group.required"));
+					preview.innerHTML = rows.map(([id, label]) => `<button type="button" data-copy-alias="${escapeHtml(id)}" title="${escapeHtml(t("modal.copy_alias"))}">
+            <b>${escapeHtml(id)}</b><span>→ ${escapeHtml(label)}</span>${iconSvg("copy")}</button>`).join("") + conflictNotes;
+				}
 			};
 			form.addEventListener("input", renderAliases);
+			form.addEventListener("change", renderAliases);
 			preview?.addEventListener("click", async (event) => {
 				const button = event.target.closest("[data-copy-alias]");
 				if (!button) return;
@@ -17014,7 +17979,7 @@
 						model: rawModel
 					};
 					if (selectedKeyIndex !== null) payload.key_index = selectedKeyIndex;
-					const viaKeySuffix = selectedKeyIndex !== null ? ` ${escapeHtml(t("modal.test_via_key", { index: selectedKeyIndex }))}` : "";
+					const viaKeySuffix = selectedKeyIndex !== null ? ` ${escapeHtml(t("modal.test_via_key", { index: selectedKeyIndex + 1 }))}` : "";
 					const result = (await apiPost("/-/admin/models/test", payload))?.result || {};
 					markKeyOutcome(selectedKeyIndex, result);
 					if (testResult) if (result.ok) {
@@ -17093,7 +18058,8 @@
 					return;
 				}
 				const aliasesChanged = showDefault?.checked !== showDefault?.defaultChecked || aliasInputs.some((field) => field.value.trim() !== field.defaultValue);
-				if (nextModel === oldModel && !aliasesChanged) {
+				const groupDisabledChanged = groupEnabledInputs.some((field) => field.checked !== field.defaultChecked);
+				if (nextModel === oldModel && !aliasesChanged && !groupDisabledChanged) {
 					closeFormModal();
 					return;
 				}
@@ -17125,10 +18091,11 @@
 					if (await updateProviderModelMapping(provider, providerModelMappingOldId({
 						label: oldModel,
 						manual: isManual
-					}), rawModel, nextModel, aliasesChanged ? {
+					}), rawModel, nextModel, aliasesChanged || groupDisabledChanged ? {
 						revision,
 						group_aliases: readAliases(),
-						hide_default: !showDefault.checked,
+						...groupDisabledChanged ? { group_disabled: readGroupDisabled() } : {},
+						hide_default: showDefault ? !showDefault.checked : false,
 						aliases_only: nextModel === oldModel
 					} : null)) closeFormModal();
 				} finally {
@@ -17214,9 +18181,16 @@
 			});
 			root.addEventListener("change", (event) => {
 				const select = event.target.closest("[data-provider-model-status-filter]");
-				if (!select || !root.contains(select)) return;
-				state.providerModelFilters.status = String(select.value || "");
-				renderProviderDrawer({ force: true });
+				if (select && root.contains(select)) {
+					state.providerModelFilters.status = String(select.value || "");
+					renderProviderDrawer({ force: true });
+					return;
+				}
+				const groupSelect = event.target.closest("[data-provider-model-group-filter]");
+				if (groupSelect && root.contains(groupSelect)) {
+					state.providerModelFilters.group = String(groupSelect.value || "");
+					renderProviderDrawer({ force: true });
+				}
 			});
 			root.addEventListener("click", async (event) => {
 				const viewButton = event.target.closest("[data-provider-model-view]");
@@ -17656,7 +18630,7 @@
 			return `
       <form class="failure-policy-card failure-policy-form collapsible-card" data-error-type="${escapeHtml(errorType)}">
         <div class="failure-policy-head collapsible-card-header">
-          <span class="status-dot ${dotTone}"></span>
+          ${stateIconBadge(dotTone === "bad" ? "alert" : dotTone === "warn" ? "clock" : "shield", dotTone, "policy-state-icon")}
           <h3>${escapeHtml(errorType)}</h3>
           <select class="control compact-control" name="cooldown_scope" aria-label="${escapeHtml(errorType)} cooldown scope">
             ${[
@@ -19684,6 +20658,16 @@
 			const outcome = summary.outcome || "unknown";
 			const routeTone = routeOutcomeTone(outcome);
 			const clientKeyTitle = [String(detail.client_key_name || "").trim(), String(detail.client_key_masked || "").trim()].filter(Boolean).join(" · ");
+			const traceEvents = Array.isArray(detail.routing_trace) ? detail.routing_trace : [];
+			const finalAttempt = [...attempts].reverse().find((a) => a && a.outcome === "success" && (!summary.final_provider || a.provider === summary.final_provider)) || [...attempts].reverse().find((a) => a && (!summary.final_provider || a.provider === summary.final_provider)) || null;
+			const finalSelectedEvent = [...traceEvents].reverse().find((ev) => ev?.code === "selected" && (!summary.final_provider || ev.provider === summary.final_provider)) || null;
+			const finalKeyInfo = summary.final_provider ? resolveProviderKeyInfo(summary.final_provider, {
+				keyId: finalAttempt?.key_id || finalSelectedEvent?.key_id || "",
+				keyIndex: finalAttempt?.key_index ?? finalSelectedEvent?.key_index ?? null,
+				keyMasked: finalAttempt?.key_masked || finalSelectedEvent?.key_masked || "",
+				fallbackGroupName: finalSelectedEvent?.key_group || ""
+			}) : null;
+			const finalProviderMarkup = finalKeyInfo && (finalKeyInfo.keyNumber || finalKeyInfo.masked || finalKeyInfo.groupName) ? `<div class="request-result-provider-detail"><div class="request-result-provider-head"><strong>${escapeHtml(summary.final_provider)}</strong>${finalKeyInfo.groupName ? keyGroupPill(finalKeyInfo.groupName, finalKeyInfo.groupIndex, { compact: true }) : ""}</div>${finalKeyInfo.keyNumber || finalKeyInfo.masked ? `<span class="request-result-provider-meta">${finalKeyInfo.keyNumber ? `<span class="request-result-key-tag mono">${escapeHtml(finalKeyInfo.keyNumber)}</span>` : ""}${finalKeyInfo.masked ? `<code class="mono">${escapeHtml(finalKeyInfo.masked)}</code>` : ""}</span>` : ""}</div>` : "";
 			el("drawerSubtitle").textContent = `${detail.request_id || "-"} / ${detail.state || "unknown"}`;
 			updateDOM(el("drawerBody"), `
       <section class="request-result-band tone-${escapeHtml(requestTone(detail))} outcome-${escapeHtml(routeTone)}${clientKeyTitle ? " has-client-key" : ""}">
@@ -19705,7 +20689,14 @@
 				icon: "server",
 				label: t("req.summary_final_provider"),
 				value: summary.final_provider || "",
-				jump: "provider"
+				markup: finalProviderMarkup,
+				jump: "provider",
+				tip: [
+					summary.final_provider,
+					finalKeyInfo?.keyNumber,
+					finalKeyInfo?.masked,
+					finalKeyInfo?.groupName
+				].filter(Boolean).join(" · ")
 			})}
           ${clientKeyTitle ? requestResultStat({
 				kind: "client-key",
@@ -20019,6 +21010,15 @@
 				const desc = synthetic ? t("req.synthetic_record_desc") : t("req.no_attempts_desc");
 				return `<div class="request-attempts-empty">${iconSvg("info")}<span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(desc)}</small></span></div>`;
 			}
+			const traceGroupByAttempt = /* @__PURE__ */ new Map();
+			const traceGroupByProviderKey = /* @__PURE__ */ new Map();
+			(Array.isArray(detail?.routing_trace) ? detail.routing_trace : []).forEach((ev) => {
+				if (ev?.code !== "selected") return;
+				const gname = String(ev.key_group || "").trim();
+				if (!gname) return;
+				if (ev.attempt_no) traceGroupByAttempt.set(Number(ev.attempt_no), gname);
+				if (ev.provider !== void 0 && ev.key_index !== void 0) traceGroupByProviderKey.set(`${ev.provider}:${ev.key_index}`, gname);
+			});
 			return `
       <div class="attempt-table-scroll">
         <table class="attempt-data-table">
@@ -20030,11 +21030,22 @@
 				const usage = usageFrom(attempt);
 				const result = attempt.outcome === "success" ? t("req.success") : attempt.reason || attempt.error_type || t("req.failed");
 				const key = attempt.key_masked || attempt.key_id || "-";
-				const keyNumber = requestKeyNumber(attempt.key_index);
-				const keyDisplay = [keyNumber, key].filter(Boolean).join(" · ");
+				const fallbackGroup = traceGroupByAttempt.get(Number(attempt.attempt_no)) || traceGroupByProviderKey.get(`${attempt.provider}:${attempt.key_index}`) || "";
+				const keyInfo = resolveProviderKeyInfo(attempt.provider, {
+					keyId: attempt.key_id,
+					keyIndex: attempt.key_index,
+					keyMasked: attempt.key_masked,
+					fallbackGroupName: fallbackGroup
+				});
+				const keyNumber = keyInfo.keyNumber || requestKeyNumber(attempt.key_index);
+				const keyDisplay = [
+					keyNumber,
+					key,
+					keyInfo.groupName
+				].filter(Boolean).join(" · ");
 				return `<tr class="tone-${attempt.outcome === "success" ? "success" : "danger"}">
               <td><span class="attempt-result-cluster"><strong class="mono">#${escapeHtml(attempt.attempt_no || "-")}</strong><span data-tip="${escapeHtml(attempt.upstream_error_summary || result)}">${badge(result, attempt.outcome === "success" ? "ok" : "bad")}</span></span></td>
-              <td><span class="attempt-provider-cluster"><strong>${iconSvg("server")}${escapeHtml(attempt.provider || "-")}</strong><small class="attempt-key-meta" data-tip="${escapeHtml(keyDisplay)}">${keyNumber ? `<b>${escapeHtml(keyNumber)}</b>` : ""}<span class="mono">${escapeHtml(key)}</span></small></span></td>
+              <td><span class="attempt-provider-cluster"><strong>${iconSvg("server")}${escapeHtml(attempt.provider || "-")}</strong><small class="attempt-key-meta" data-tip="${escapeHtml(keyDisplay)}">${keyNumber ? `<b>${escapeHtml(keyNumber)}</b>` : ""}<span class="mono">${escapeHtml(key)}</span>${keyInfo.groupName ? keyGroupPill(keyInfo.groupName, keyInfo.groupIndex, { compact: true }) : ""}</small></span></td>
               <td><span class="attempt-model-cluster"><strong class="mono" data-tip="${escapeHtml(attempt.provider_model || "-")}">${escapeHtml(attempt.provider_model || "-")}</strong><small>${escapeHtml(shortFormatLabel(attempt.upstream_format || "-"))}</small></span></td>
               <td><span class="attempt-timing-cluster mono"><span>${escapeHtml(t("req.attempt_headers"))} <strong>${attempt.upstream_headers_ms ? escapeHtml(fmtCompactMs(attempt.upstream_headers_ms)) : "-"}</strong></span><span>${escapeHtml(t("req.attempt_first_event"))} <strong>${attempt.first_event_ms ? escapeHtml(fmtCompactMs(attempt.first_event_ms)) : "-"}</strong></span><span>${escapeHtml(t("req.attempt_total"))} <strong>${attempt.duration_ms ? escapeHtml(fmtCompactMs(attempt.duration_ms)) : "-"}</strong></span></span></td>
               <td><span class="attempt-usage-cluster"><strong class="mono" data-tip="${escapeHtml(fmtInt(usage.total_tokens))}">${escapeHtml(fmtTokenCount(usage.total_tokens))}</strong>${renderCost({
@@ -20199,7 +21210,7 @@
 			if (step.code === "selected") return "radar";
 			if (step.code === "attempt_succeeded") return "check";
 			if (step.code === "attempt_failed" || step.code === "no_candidate") return "alert";
-			return "dot";
+			return "info";
 		}
 		function renderRoutingFormatPath(source, target) {
 			const formats = [source, target].filter(Boolean);
@@ -20211,10 +21222,16 @@
 			const tone = routingTraceTone(step);
 			const event = step.event || {};
 			const identity = routingTraceIdentity(event);
-			const keyNumber = requestKeyNumber(event.key_index);
-			if (keyNumber) {
+			const keyInfo = event.provider || event.key_index !== void 0 || event.key_masked || event.key_group || event.key_id ? resolveProviderKeyInfo(event.provider, {
+				keyId: event.key_id,
+				keyIndex: event.key_index,
+				keyMasked: event.key_masked,
+				fallbackGroupName: event.key_group || ""
+			}) : null;
+			const insertChips = [keyInfo?.keyNumber || requestKeyNumber(event.key_index), keyInfo?.groupName].filter(Boolean);
+			if (insertChips.length) {
 				const providerIndex = identity.indexOf(event.provider);
-				identity.splice(providerIndex >= 0 ? providerIndex + 1 : 0, 0, keyNumber);
+				identity.splice(providerIndex >= 0 ? providerIndex + 1 : 0, 0, ...insertChips);
 			}
 			let evidence = identity.length ? chipList(identity) : escapeHtml("-");
 			const notes = [];
@@ -20268,11 +21285,24 @@
 				return t("req.route_summary_native", { format: routingFormatDisplayName(summary.sourceFormat) });
 			}
 			if (step.kind === "candidate_filter") return t("req.route_summary_filtered", { count: fmtInt(step.eventCount || 0) });
-			if (step.code === "selected") return t("req.route_summary_selected", {
-				provider: event.provider || "-",
-				key: requestKeyNumber(event.key_index) || t("req.key_unknown"),
-				model: event.provider_model || "-"
-			});
+			if (step.code === "selected") {
+				const keyInfo = resolveProviderKeyInfo(event.provider, {
+					keyId: event.key_id,
+					keyIndex: event.key_index,
+					keyMasked: event.key_masked,
+					fallbackGroupName: event.key_group || ""
+				});
+				const keyBase = keyInfo.keyNumber || t("req.key_unknown");
+				const keyDetails = [keyInfo.masked, keyInfo.groupName].filter(Boolean).join(" · ");
+				return t("req.route_summary_selected", {
+					provider: event.provider || "-",
+					key: keyDetails ? t("req.key_with_meta", {
+						key: keyBase,
+						meta: keyDetails
+					}) : keyBase,
+					model: event.provider_model || "-"
+				});
+			}
 			if (step.code === "attempt_succeeded") return t("req.route_summary_succeeded", { provider: event.provider || "-" });
 			if (step.code === "attempt_failed") return t("req.route_summary_failed", {
 				provider: event.provider || "-",

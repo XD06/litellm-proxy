@@ -206,9 +206,9 @@ The dashboard is static HTML/CSS/JS served by the proxy:
 
 ### Key groups and optional model aliases
 
-In **Providers → Keys → Key groups**, assign each key to a group. Choose priority (highest first) or a traffic split. Weights of 70 and 30 send 70% and 30% of first attempts to the two groups when both can serve the model. Adding a second key to a group does not multiply its share.
+In **Providers → Keys → Key groups**, assign each key to a group. Choose priority (highest first) or a traffic split. Weights normalize automatically per model across only the groups that support, enable, and have available keys for that model (e.g. if 4 groups have weight 25 each, a model only supported by 2 groups splits 50%/50%). Adding a second key to a group does not multiply its share. Groups can also configure batch `alias_prefix` / `alias_suffix` rules (such as `-fast`), per-group disabled models, and group-scoped static models.
 
-The provider catalog keeps one row per model. Under **Models → Edit model mapping**, leave the alias fields blank to keep one client name. Add `gemini-4-carbon-fast` to expose a second name in `/v1/models` that only uses the Fast group. Uncheck **Default name** to keep only the group aliases for this provider. Clients with a model allowlist need explicit access to each alias, for example `alpha:gemini-4-carbon-fast`.
+The provider catalog keeps one row per model. Under **Models → Edit model mapping**, toggle per-group availability, leave alias fields blank to use the group's batch rule (or keep one client name), or set a per-model override like `gemini-4-carbon-fast`. Existing name collisions are skipped safely. Uncheck **Default name** (or enable **Alias only** on a group / **Hide default name** at the provider level) to expose only group aliases for this provider. Clients with a model allowlist need explicit access to each alias, for example `alpha:gemini-4-carbon-fast`.
 
 ## 🏗️ Architecture
 

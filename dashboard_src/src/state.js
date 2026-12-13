@@ -93,6 +93,7 @@ export const state = {
   providerModelFilters: {
     search: "",
     status: "",
+    group: "",
   },
   // Models tab presentation: "auto" keeps the size-based default (detailed rows
   // for small catalogs, dense chip grid for large ones). An explicit "grid" /

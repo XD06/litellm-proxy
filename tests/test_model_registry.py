@@ -984,6 +984,95 @@ class ModelRegistryTests(unittest.TestCase):
         model_registry.fetch_upstream_models(cfg, FakeRouterWithKeyEntry("alpha-key-string"), client)
         self.assertEqual(client.calls[0]["proxy_url"], "http://127.0.0.1:7000")
 
+    def test_group_scoped_disabled_static_models_and_batch_aliases(self):
+        cfg = registry_config("union")
+        keys = ["key-k1", "key-k2", "key-k3"]
+        fps = [model_registry.key_fingerprint(k) for k in keys]
+        cfg["providers"]["alpha"]["keys"] = keys
+        cfg["providers"]["beta"]["enabled"] = False
+        cfg["providers"]["alpha"]["static_models"] = ["global-static"]
+        cfg["providers"]["alpha"]["key_groups"] = [
+            {"id": "g1", "name": "Basic", "key_ids": [fps[0][:10]]},
+            {
+                "id": "g2",
+                "name": "Fast",
+                "key_ids": [fps[1][:10]],
+                "alias_suffix": "-fast",
+                "hide_default": True,
+                "disabled_models": ["m-off-g2"],
+                "static_models": ["g2-static"],
+            },
+            {
+                "id": "g3",
+                "name": "Custom",
+                "key_ids": [fps[2][:10]],
+                "disabled_models": ["m-off-all"],
+            },
+        ]
+        cfg["models"]["provider_model_capabilities"] = {
+            "alpha": {
+                "status": "ok",
+                "models": ["m-shared", "m-off-g2", "m-off-all", "collision-model-fast"],
+                "canonical_map": {
+                    "m-shared": "m-shared",
+                    "m-off-g2": "m-off-g2",
+                    "m-off-all": "m-off-all",
+                    "collision-model": "collision-model",
+                    "collision-model-fast": "collision-model-fast",
+                },
+            }
+        }
+        cfg["models"]["provider_key_model_capabilities"] = {
+            "alpha": {
+                fps[0]: {"status": "ok", "models": ["m-shared", "m-off-g2", "m-off-all", "collision-model"], "canonical_map": {}},
+                fps[1]: {"status": "ok", "models": ["m-shared", "m-off-g2", "m-off-all", "collision-model", "collision-model-fast"], "canonical_map": {}},
+                fps[2]: {"status": "ok", "models": ["m-shared", "m-off-all"], "canonical_map": {}},
+            }
+        }
+        # Also disable m-off-all in g1 and g2 so every supporting group disabled it.
+        cfg["providers"]["alpha"]["key_groups"][0]["disabled_models"] = ["m-off-all"]
+        cfg["providers"]["alpha"]["key_groups"][1]["disabled_models"].append("m-off-all")
+        model_registry.clear_cache()
+
+        # Group-scoped static_models isolation: g2-static is only on key 1, not key 0 or 2.
+        self.assertTrue(model_registry.key_supports_provider_model(cfg, "alpha", 1, "g2-static", "g2-static"))
+        self.assertFalse(model_registry.key_supports_provider_model(cfg, "alpha", 0, "g2-static", "g2-static"))
+        self.assertTrue(model_registry.key_supports_provider_model(cfg, "alpha", 0, "global-static", "global-static"))
+        # Group-scoped disabled_models: m-off-g2 disabled on key 1 only.
+        self.assertFalse(model_registry.key_supports_provider_model(cfg, "alpha", 1, "m-off-g2", "m-off-g2"))
+        self.assertTrue(model_registry.key_supports_provider_model(cfg, "alpha", 0, "m-off-g2", "m-off-g2"))
+
+        payload = model_registry.models_from_capabilities(cfg, FakeRouter())
+        ids = [m["id"] for m in payload["data"]]
+        self.assertIn("m-shared", ids)
+        self.assertIn("m-shared-fast", ids)
+        self.assertNotIn("g2-static", ids)
+        self.assertIn("g2-static-fast", ids)
+        self.assertIn("m-off-g2", ids)
+        self.assertNotIn("m-off-g2-fast", ids)
+        self.assertNotIn("m-off-all", ids)
+        self.assertNotIn("m-off-all-fast", ids)
+
+        # Collision: g2's rule wants "collision-model-fast", which is already a real model -> skipped safely.
+        table = model_registry.resolve_group_alias_table(cfg)
+        self.assertTrue(any(c["candidate_alias"] == "collision-model-fast" and c["reason"] == "collision" for c in table["conflicts"]))
+        self.assertNotIn("collision-model-fast", table["by_alias"])
+
+        # g2 has hide_default=True: g2 excludes default "g2-static" while g2-static has live "g2-static-fast",
+        # so default "g2-static" is hidden when only g2 supports it, while m-shared stays visible via g1/g3.
+        self.assertTrue(model_registry.group_excludes_default(cfg, "alpha", "g2", "g2-static"))
+        self.assertFalse(model_registry.group_excludes_default(cfg, "alpha", "g1", "m-shared"))
+        self.assertTrue(model_registry.default_hidden(cfg, "alpha", "g2-static"))
+        self.assertFalse(model_registry.default_hidden(cfg, "alpha", "m-shared"))
+
+        # Provider-wide hide_all_defaults hides default "m-shared" when it has any live alias.
+        cfg["providers"]["alpha"]["hide_all_defaults"] = True
+        model_registry.clear_cache()
+        self.assertTrue(model_registry.default_hidden(cfg, "alpha", "m-shared"))
+        ids_hidden = [m["id"] for m in model_registry.models_from_capabilities(cfg, FakeRouter())["data"]]
+        self.assertNotIn("m-shared", ids_hidden)
+        self.assertIn("m-shared-fast", ids_hidden)
+
 
 if __name__ == "__main__":
     unittest.main()

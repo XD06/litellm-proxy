@@ -14,7 +14,7 @@ from urllib.parse import quote
 import model_registry
 import scheduler_policy
 from config_loader import join_base_url
-from proxy_utils import key_proxy, key_value, resolve_proxy_url, resolve_upstream_proxy
+from proxy_utils import key_fingerprint, key_proxy, key_value, resolve_proxy_url, resolve_upstream_proxy
 
 
 PROVIDER_SELECT_MODES = ("priority_failover", "round_robin", "weighted_rr", "random", "auto")
@@ -29,9 +29,7 @@ def _key_fingerprint(key_value_str: str) -> str:
 
     Only the first 16 hex chars are kept — enough to avoid collisions in any
     realistic key pool, while never exposing the raw secret on disk."""
-    if not key_value_str:
-        return ""
-    return hashlib.sha256(key_value_str.encode("utf-8")).hexdigest()[:16]
+    return key_fingerprint(key_value_str)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,9 +132,7 @@ def _mask_key(key: str, prefix: int = 6, suffix: int = 2) -> str:
 
 
 def _hash_key_short(key: str) -> str:
-    if not key:
-        return ""
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+    return key_fingerprint(key)[:10]
 
 
 def _record_trace(trace: Any, code: str, *, stage: str = "routing", owner: str = "", **details: Any) -> None:
@@ -183,10 +179,7 @@ class UpstreamRouter:
     def __init__(self, cfg: Dict[str, Any]):
         self.cfg = cfg
         self._group_aliases = {}
-        for alias, provider, raw, ids in model_registry.group_aliases(cfg):
-            if alias in self._group_aliases:
-                raise ValueError("ambiguous group alias")
-            self._group_aliases[alias] = (provider, raw, ids)
+        self._rebuild_group_aliases()
         self._groups = {
             p: {kid: g for g in c["key_groups"] for kid in g["key_ids"]}
             for p, c in (cfg.get("providers") or {}).items() if c.get("key_groups")
@@ -485,6 +478,7 @@ class UpstreamRouter:
                 is_stream=is_stream,
             )
             if routing_trace is not None:
+                group_info = self._groups.get(provider, {}).get(key_fingerprint[:10]) or {}
                 _record_trace(
                     routing_trace,
                     "selected",
@@ -496,6 +490,7 @@ class UpstreamRouter:
                     provider_model=resolved_model,
                     upstream_format=upstream_format,
                     attempt_no=attempt_no,
+                    **({"key_group": group_info.get("name", ""), "key_group_id": group_info.get("id", "")} if group_info.get("name") else {}),
                 )
 
             yield Attempt(
@@ -1196,6 +1191,39 @@ class UpstreamRouter:
         self._provider_support_cache[cache_key] = bool(supported)
         return bool(supported)
 
+    def _rebuild_group_aliases(self) -> None:
+        table = model_registry.resolve_group_alias_table(self.cfg)
+        providers_cfg = self.cfg.get("providers") or {}
+        group_cache: Dict[str, Dict[str, Any]] = {}
+        key_count_cache: Dict[Tuple[str, frozenset], int] = {}
+        aliases = {}
+        for alias, provider, raw, ids, gid, _src in table["entries"]:
+            if alias in aliases:
+                raise ValueError("ambiguous group alias")
+            if provider not in group_cache:
+                pcfg = providers_cfg.get(provider) or {}
+                group_cache[provider] = {
+                    str(g["id"]): g
+                    for g in (pcfg.get("key_groups") or [])
+                    if isinstance(g, dict) and g.get("id")
+                }
+            key_ids = frozenset(ids)
+            count_key = (provider, key_ids)
+            if count_key not in key_count_cache:
+                keys = (providers_cfg.get(provider) or {}).get("keys") or []
+                key_count_cache[count_key] = sum(
+                    _hash_key_short(key_value(key)) in key_ids for key in keys
+                )
+            aliases[alias] = (
+                provider,
+                raw,
+                key_ids,
+                gid,
+                group_cache[provider].get(gid),
+                key_count_cache[count_key],
+            )
+        self._group_aliases = aliases
+
     def _provider_model_candidates(
         self, provider: str, canonical_model: str, *, _refresh: bool = True
     ) -> Tuple[str, ...]:
@@ -1207,14 +1235,15 @@ class UpstreamRouter:
             return cached
         alias = self._group_aliases.get(canonical_model)
         if alias:
-            return (alias[1],) if provider == alias[0] else ()
-        if model_registry.default_hidden(self.cfg, provider, canonical_model):
-            return ()
-        candidates = tuple(
-            model_registry.resolve_provider_model_candidates(
-                self.cfg, provider, canonical_model
+            candidates: Tuple[str, ...] = (alias[1],) if provider == alias[0] else ()
+        elif model_registry.default_hidden(self.cfg, provider, canonical_model):
+            candidates = ()
+        else:
+            candidates = tuple(
+                model_registry.resolve_provider_model_candidates(
+                    self.cfg, provider, canonical_model
+                )
             )
-        )
         if len(self._provider_model_candidates_cache) >= 4096:
             self._provider_model_candidates_cache.clear()
         self._provider_model_candidates_cache[cache_key] = candidates
@@ -1241,18 +1270,22 @@ class UpstreamRouter:
             return cached
         keys = ((self.cfg.get("providers") or {}).get(provider) or {}).get("keys") or []
         alias = self._group_aliases.get(canonical_model)
-        prepared = tuple(
-            (
-                index,
-                key_value(key_entry),
-                _key_fingerprint(key_value(key_entry)),
-                model_registry.key_supports_provider_model(
-                    self.cfg, provider, index, canonical_model, provider_model
-                ) is not False,
-            )
-            for index, key_entry in enumerate(keys)
-            if not alias or _hash_key_short(key_value(key_entry)) in alias[2]
-        )
+        prov_groups = self._groups.get(provider)
+        prepared_list = []
+        for index, key_entry in enumerate(keys):
+            raw_k = key_value(key_entry)
+            fp = _key_fingerprint(raw_k)
+            if alias and fp[:10] not in alias[2]:
+                continue
+            supported = model_registry.key_supports_provider_model(
+                self.cfg, provider, index, canonical_model, provider_model
+            ) is not False
+            if supported and not alias and prov_groups:
+                grp = prov_groups.get(fp[:10])
+                if grp and model_registry.group_excludes_default(self.cfg, provider, grp["id"], provider_model):
+                    supported = False
+            prepared_list.append((index, raw_k, fp, supported))
+        prepared = tuple(prepared_list)
         if len(self._key_candidate_cache) >= 4096:
             self._key_candidate_cache.clear()
         self._key_candidate_cache[cache_key] = prepared
@@ -1266,6 +1299,7 @@ class UpstreamRouter:
         self._provider_support_cache.clear()
         self._provider_model_candidates_cache.clear()
         self._key_candidate_cache.clear()
+        self._rebuild_group_aliases()
     
     def _clear_provider_support_cache(self) -> None:
         self._provider_support_cache.clear()
@@ -1746,6 +1780,7 @@ class UpstreamRouter:
         allowed_upstream_formats: Optional[List[str]],
         mutate_rotation: bool = True,
     ) -> List[Tuple[str, str]]:
+        self._refresh_model_caches()
         allowed = [str(f) for f in (allowed_upstream_formats or [client_format or "chat_completions"]) if str(f)]
         if not allowed:
             allowed = ["chat_completions"]
@@ -1758,14 +1793,14 @@ class UpstreamRouter:
 
         alias = self._group_aliases.get(canonical_model)
         if alias:
-            provider, raw, ids = alias
+            provider, raw, _ids, _gid, group, count = alias
             pcfg = self.cfg["providers"][provider]
             caps = ((self.cfg.get("models") or {}).get("provider_model_capabilities") or {}).get(provider) or {}
             if (not pcfg.get("enabled", True)
                     or model_registry.provider_model_id_disabled(self.cfg, provider, raw, caps.get("canonical_map"))
-                    or model_registry.provider_model_disabled(self.cfg, provider, canonical_model)):
+                    or model_registry.provider_model_disabled(self.cfg, provider, canonical_model)
+                    or model_registry.group_model_disabled(group, canonical_model, raw, caps.get("canonical_map"))):
                 return []
-            count = sum(_hash_key_short(key_value(key)) in ids for key in pcfg.get("keys") or [])
             return [(provider, fmt) for fmt in self._supported_formats(provider, format_order) for _ in range(count)]
         provider_items = self._select_provider_items(canonical_model)
         provider_select = self._provider_select_mode(canonical_model)
@@ -1954,6 +1989,8 @@ class UpstreamRouter:
                 if slot not in self._group_scores and len(self._group_scores) >= 4096:
                     self._group_scores.pop(next(iter(self._group_scores)))
                 scores = self._group_scores.setdefault(slot, {})
+                for stale_gid in [gid for gid in scores if gid not in groups]:
+                    scores.pop(stale_gid, None)
                 total = 0
                 for gid, group in groups.items():
                     weight = group.get("weight", 1)

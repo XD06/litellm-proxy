@@ -946,6 +946,78 @@ class AdminApiTests(unittest.TestCase):
             self.assertEqual(self.patch_json(path, dict(payload, revision=4, group_aliases=[]), headers=headers)[0], 200)
             self.assertNotIn("shared-fast", [m["id"] for m in self.get_json("/v1/models")[1]["data"]])
 
+    def test_key_group_batch_rules_group_disabled_and_scoped_static_models_e2e(self):
+        keys = ["alpha-one", "alpha-two"]
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {
+                    "alpha": {"status": "ok", "models": ["raw"], "canonical_map": {"shared": "raw"}},
+                },
+            },
+            "providers": {
+                "alpha": {"base_url": "https://alpha.example", "keys": keys},
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        kids = [entry["key_id"] for entry in manager.snapshot()["providers"]["alpha"]["keys"]]
+        groups = [
+            {"id": "a", "name": "Basic", "key_ids": kids[:1], "weight": 50, "priority": 1},
+            {"id": "b", "name": "Fast", "key_ids": kids[1:], "weight": 50, "priority": 2, "alias_suffix": "-fast"},
+        ]
+        headers = {"Content-Type": "application/json", "X-Admin-Key": "admin-secret"}
+        with patch.object(sse2json, "CLIENT_KEYS", None), self.runtime_config(manager):
+            status, _ = self.patch_json(
+                "/-/admin/providers/alpha/key-groups",
+                {"group_mode": "weighted", "key_groups": groups, "hide_all_defaults": False, "revision": 0},
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+
+            status, body = self.patch_json(
+                "/-/admin/providers/alpha/static-models",
+                {"group_static_models": {"b": ["b-static"]}, "revision": 1},
+                headers=headers,
+            )
+            self.assertEqual(status, 200, body)
+
+            _, catalog = self.get_json("/v1/models")
+            ids = [m["id"] for m in catalog["data"]]
+            self.assertIn("shared", ids)
+            self.assertIn("shared-fast", ids)
+            self.assertIn("b-static", ids)
+            self.assertIn("b-static-fast", ids)
+
+            # Group-level disable of "raw" on group b removes "shared-fast" while keeping "shared" on group a.
+            status, body = self.patch_json(
+                "/-/admin/providers/alpha/models/map",
+                {"raw_model": "raw", "aliases_only": True, "group_disabled": {"b": True}, "revision": 2},
+                headers=headers,
+            )
+            self.assertEqual(status, 200, body)
+            _, catalog2 = self.get_json("/v1/models")
+            ids2 = [m["id"] for m in catalog2["data"]]
+            self.assertIn("shared", ids2)
+            self.assertNotIn("shared-fast", ids2)
+
+            # Also disable group a -> "shared" disappears completely.
+            status, _ = self.patch_json(
+                "/-/admin/providers/alpha/models/map",
+                {"raw_model": "raw", "aliases_only": True, "group_disabled": {"a": True}, "revision": 3},
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            _, catalog3 = self.get_json("/v1/models")
+            self.assertNotIn("shared", [m["id"] for m in catalog3["data"]])
+
+            # Check admin client-key catalog still sees b-static and b-static-fast.
+            status, picker = self.get_json("/-/admin/client-keys/catalog", headers=headers)
+            self.assertEqual(status, 200)
+            alpha_models = next(p["models"] for p in picker["providers"] if p["name"] == "alpha")
+            self.assertIn("b-static-fast", alpha_models)
+            self.assertNotIn("shared", alpha_models)
+
     def test_admin_provider_model_mapping_renames_auto_model(self):
         cfg = {
             "server": {"admin_key": "admin-secret"},

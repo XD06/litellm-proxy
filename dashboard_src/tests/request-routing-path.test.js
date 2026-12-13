@@ -123,5 +123,8 @@ assert.doesNotMatch(styles, /#detailDrawer \.request-result-message\s*\{[^}]*bor
 assert.match(styles, /#detailDrawer \.request-result-message \.keyword[\s\S]*background:\s*transparent/, "request detail prose must not become a field of colored keyword chips");
 assert.match(requestDetail, /function requestKeyNumber[\s\S]*index \+ 1/, "zero-based key indexes must render as human-readable Key 1 labels");
 assert.match(requestDetail, /attempt-key-meta[\s\S]*keyNumber/, "attempt rows must show the human-readable key position next to the masked key");
+assert.match(requestDetail, /resolveProviderKeyInfo/, "request detail must resolve key number, masked key, and key group membership");
+assert.match(requestDetail, /request-result-provider-meta/, "final provider stat cell must surface key index, masked key, and group pill");
+assert.match(routingPath, /routingTraceStepSummary[\s\S]*resolveProviderKeyInfo[\s\S]*req\.key_with_meta/, "selected routing step summary must include masked key and key group");
 
 console.log("request routing path tests passed");

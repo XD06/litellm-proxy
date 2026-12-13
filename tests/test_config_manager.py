@@ -1093,6 +1093,101 @@ class ConfigManagerTests(unittest.TestCase):
         with open(overlay_path + ".bak", "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"routing": {"max_attempts": 3}})
 
+    def test_key_groups_preserve_and_validate_rules_disabled_and_static(self):
+        _, path = self.temp_paths()
+        base = base_config()
+        base["providers"]["alpha"]["keys"] = ["one", "two"]
+        manager = config_manager.RuntimeConfigManager(base, overlay_path=path)
+        kids = [k["key_id"] for k in manager.snapshot()["providers"]["alpha"]["keys"]]
+        groups = [
+            {
+                "id": "basic",
+                "name": "Basic",
+                "key_ids": kids[:1],
+                "weight": 50,
+                "priority": 1,
+            },
+            {
+                "id": "fast",
+                "name": "Fast",
+                "key_ids": kids[1:],
+                "weight": 50,
+                "priority": 2,
+                "alias_prefix": "",
+                "alias_suffix": "-fast",
+                "hide_default": True,
+                "disabled_models": ["raw-off"],
+                "static_models": ["fast-static"],
+            },
+        ]
+        with self.assertRaises(config_manager.ConfigValidationError):
+            bad = [dict(groups[0]), dict(groups[1], alias_suffix="bad suffix!")]
+            manager.update_key_groups("alpha", bad, "weighted", 0)
+
+        manager.update_key_groups("alpha", groups, "weighted", 0, hide_all_defaults=True)
+        prov = manager.snapshot()["providers"]["alpha"]
+        self.assertTrue(prov["hide_all_defaults"])
+        self.assertEqual(prov["key_groups"][1]["alias_suffix"], "-fast")
+        self.assertTrue(prov["key_groups"][1]["hide_default"])
+        self.assertEqual(prov["key_groups"][1]["disabled_models"], ["raw-off"])
+        self.assertEqual(prov["key_groups"][1]["static_models"], ["fast-static"])
+
+        # Omitting optional fields in a subsequent update preserves existing ones.
+        stripped = [
+            {"id": g["id"], "name": g["name"], "key_ids": g["key_ids"], "weight": 70 if i == 0 else 30, "priority": g["priority"]}
+            for i, g in enumerate(groups)
+        ]
+        manager.update_key_groups("alpha", stripped, "weighted", 1)
+        prov2 = manager.snapshot()["providers"]["alpha"]
+        self.assertEqual(prov2["key_groups"][1]["alias_suffix"], "-fast")
+        self.assertEqual(prov2["key_groups"][1]["disabled_models"], ["raw-off"])
+        self.assertEqual(prov2["key_groups"][1]["static_models"], ["fast-static"])
+
+    def test_group_disabled_and_scoped_static_models_mutations(self):
+        _, path = self.temp_paths()
+        base = base_config()
+        base["providers"]["alpha"]["keys"] = ["one", "two"]
+        manager = config_manager.RuntimeConfigManager(base, overlay_path=path)
+        kids = [k["key_id"] for k in manager.snapshot()["providers"]["alpha"]["keys"]]
+        groups = [
+            {"id": "a", "name": "A", "key_ids": kids[:1], "weight": 50, "priority": 1},
+            {"id": "b", "name": "B", "key_ids": kids[1:], "weight": 50, "priority": 2, "alias_suffix": "-fast"},
+        ]
+        manager.update_key_groups("alpha", groups, "weighted", 0)
+        manager.update_provider_static_models_scoped(
+            "alpha",
+            provider_static_models=["global-m"],
+            group_static_models={"b": ["b-only-m"]},
+            revision=1,
+        )
+        # Rule alias from group b allows hide_default=True without explicit group_aliases.
+        manager.update_provider_model_mapping(
+            "alpha",
+            model="",
+            raw_model="b-only-m",
+            group_disabled={"a": True},
+            hide_default=True,
+            revision=2,
+            aliases_only=True,
+        )
+        # Disabling group b too leaves no live client alias, so hide_default=True must fail.
+        with self.assertRaises(config_manager.ConfigValidationError):
+            manager.update_provider_model_mapping(
+                "alpha",
+                model="",
+                raw_model="b-only-m",
+                group_disabled={"b": True},
+                hide_default=True,
+                revision=3,
+                aliases_only=True,
+            )
+        restored = config_manager.RuntimeConfigManager(base, overlay_path=path)
+        prov = restored.snapshot()["providers"]["alpha"]
+        self.assertEqual(prov["static_models"], ["global-m"])
+        self.assertEqual(prov["key_groups"][0]["disabled_models"], ["b-only-m"])
+        self.assertEqual(prov["key_groups"][1]["static_models"], ["b-only-m"])
+        self.assertEqual(prov["hidden_defaults"], ["b-only-m"])
+
 
 if __name__ == "__main__":
     unittest.main()

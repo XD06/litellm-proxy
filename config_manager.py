@@ -622,12 +622,58 @@ class RuntimeConfigManager:
             models["provider_model_disabled"] = disabled_map
         return self.config
 
-    def update_key_groups(self, provider, groups, mode, revision):
+    @classmethod
+    def _normalize_model_id_list(cls, value: Any, field_name: str, *, allow_csv: bool = False) -> list:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            if not allow_csv:
+                raise ConfigValidationError(f"{field_name} must be a list of model id strings")
+            raw_items = value.split(",")
+        elif isinstance(value, list):
+            raw_items = value
+        else:
+            raise ConfigValidationError(f"{field_name} must be a list of model id strings")
+        seen = set()
+        out = []
+        for item in raw_items:
+            raw_id = item.get("id") if isinstance(item, dict) else item
+            text = str(raw_id or "").strip()
+            if not text:
+                if allow_csv and isinstance(value, str):
+                    continue
+                if isinstance(item, str) and not item.strip():
+                    continue
+                raise ConfigValidationError(f"{field_name} contains an empty model id")
+            model_id = cls._validate_model_id(text)
+            if model_id in seen:
+                continue
+            seen.add(model_id)
+            out.append(model_id)
+        return out
+
+    @staticmethod
+    def _validate_group_affix(value: Any, field_name: str) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ConfigValidationError(f"{field_name} must be a string")
+        cleaned = value.strip()
+        if cleaned and not re.fullmatch(r"[\w./-]{1,64}", cleaned):
+            raise ConfigValidationError(f"Invalid {field_name}: allowed characters are letters, digits, _, ., /, - (max 64)")
+        return cleaned
+
+    def update_key_groups(self, provider, groups, mode, revision, hide_all_defaults=None):
         with self._locked_overlay() as overlay:
             self._require_provider(provider)
             if revision != self._revision or not isinstance(groups, list) or mode not in ("priority", "weighted"):
                 raise ConfigValidationError("Invalid or stale groups. Reopen the editor.")
             cfg = self.config["providers"][provider]
+            existing_by_id = {
+                g["id"]: g
+                for g in (cfg.get("key_groups") or [])
+                if isinstance(g, dict) and g.get("id")
+            }
             live = sorted(_hash_key_short(key_value(k)) for k in cfg.get("keys") or [])
             names, ids, members, clean = set(), set(), [], []
             for g in groups:
@@ -642,62 +688,214 @@ class RuntimeConfigManager:
                 weight, priority = g.get("weight", 1), g.get("priority", 1)
                 if any(type(v) is not int or not 1 <= v <= 9999 for v in (weight, priority)):
                     raise ConfigValidationError("Weight and priority must be integers from 1 to 9999")
+                prev = existing_by_id.get(gid) or {}
+                alias_prefix = self._validate_group_affix(
+                    g["alias_prefix"] if "alias_prefix" in g else prev.get("alias_prefix", ""),
+                    "alias_prefix",
+                )
+                alias_suffix = self._validate_group_affix(
+                    g["alias_suffix"] if "alias_suffix" in g else prev.get("alias_suffix", ""),
+                    "alias_suffix",
+                )
+                hide_default = bool(g["hide_default"] if "hide_default" in g else prev.get("hide_default", False))
+                disabled_models = self._normalize_model_id_list(
+                    g["disabled_models"] if "disabled_models" in g else prev.get("disabled_models", []),
+                    "disabled_models",
+                )
+                static_models = self._normalize_model_id_list(
+                    g["static_models"] if "static_models" in g else prev.get("static_models", []),
+                    "static_models",
+                )
                 names.add(name.strip().casefold())
                 ids.add(gid)
                 members.extend(keys)
-                clean.append(dict(id=gid, name=name.strip(), key_ids=keys, weight=weight, priority=priority))
+                entry = dict(id=gid, name=name.strip(), key_ids=keys, weight=weight, priority=priority)
+                if alias_prefix:
+                    entry["alias_prefix"] = alias_prefix
+                if alias_suffix:
+                    entry["alias_suffix"] = alias_suffix
+                if hide_default:
+                    entry["hide_default"] = True
+                if disabled_models:
+                    entry["disabled_models"] = disabled_models
+                if static_models:
+                    entry["static_models"] = static_models
+                clean.append(entry)
             if groups and (sorted(members) != live or len(set(live)) != len(live)):
                 raise ConfigValidationError("Assign every unique key to exactly one group")
             if any(row["group_id"] not in ids for row in cfg.get("group_aliases") or []):
                 raise ConfigValidationError("Remove model aliases before deleting a group")
-            overlay.setdefault("providers", {}).setdefault(provider, {}).update(key_groups=clean, group_mode=mode)
+            prov_overlay = overlay.setdefault("providers", {}).setdefault(provider, {})
+            prov_overlay.update(key_groups=clean, group_mode=mode)
+            if not clean:
+                prov_overlay["hide_all_defaults"] = False
+            elif hide_all_defaults is not None:
+                prov_overlay["hide_all_defaults"] = bool(hide_all_defaults)
         return self.config
 
-    def _write_group_aliases(self, overlay, provider, raw, rows, revision, new_model, hide_default):
+    def update_provider_static_models_scoped(
+        self,
+        provider: str,
+        *,
+        provider_static_models=None,
+        group_static_models=None,
+        revision=None,
+    ) -> Dict[str, Any]:
+        with self._locked_overlay() as overlay:
+            self._require_provider(provider)
+            if revision is not None and revision != self._revision:
+                raise ConfigValidationError("Stale configuration. Reopen the editor.")
+            prov_overlay = overlay.setdefault("providers", {}).setdefault(provider, {})
+            if provider_static_models is not None:
+                prov_overlay["static_models"] = self._normalize_model_id_list(
+                    provider_static_models, "provider_static_models", allow_csv=True
+                )
+            if group_static_models is not None:
+                if not isinstance(group_static_models, dict):
+                    raise ConfigValidationError("group_static_models must be an object")
+                cfg_groups = copy.deepcopy(self.config["providers"][provider].get("key_groups") or [])
+                if group_static_models and not cfg_groups:
+                    raise ConfigValidationError("Provider has no key groups configured")
+                by_id = {g["id"]: g for g in cfg_groups if isinstance(g, dict) and g.get("id")}
+                for gid, raw_models in group_static_models.items():
+                    if gid not in by_id:
+                        raise ConfigValidationError(f"Unknown key group: {gid}")
+                    cleaned = self._normalize_model_id_list(raw_models, "static_models", allow_csv=True)
+                    if cleaned:
+                        by_id[gid]["static_models"] = cleaned
+                    else:
+                        by_id[gid].pop("static_models", None)
+                prov_overlay["key_groups"] = cfg_groups
+        return self.config
+
+    def _write_group_disabled(self, overlay, provider, raw, group_disabled, revision):
+        if group_disabled is None:
+            return None
+        if not raw:
+            raise ConfigValidationError("raw_model is required")
+        if not isinstance(group_disabled, dict) or revision != self._revision:
+            raise ConfigValidationError("Invalid or stale aliases. Reopen the model editor.")
+        cfg = self.config["providers"][provider]
+        cfg_groups = copy.deepcopy(
+            overlay.get("providers", {}).get(provider, {}).get("key_groups")
+            or cfg.get("key_groups")
+            or []
+        )
+        by_id = {g["id"]: g for g in cfg_groups if isinstance(g, dict) and g.get("id")}
+        raw_lower = raw.lower()
+        for gid, disabled in group_disabled.items():
+            if gid not in by_id:
+                raise ConfigValidationError("Unknown key group")
+            existing = [
+                str(m).strip()
+                for m in (by_id[gid].get("disabled_models") or [])
+                if str(m or "").strip()
+            ]
+            filtered = [m for m in existing if m.lower() != raw_lower]
+            if disabled:
+                filtered.append(raw)
+            if filtered:
+                by_id[gid]["disabled_models"] = filtered
+            else:
+                by_id[gid].pop("disabled_models", None)
+        overlay.setdefault("providers", {}).setdefault(provider, {})["key_groups"] = cfg_groups
+        return cfg_groups
+
+    def _has_live_rule_alias_for_raw(self, provider, raw, client_name, groups_override=None):
+        cfg = self.config["providers"][provider]
+        groups = groups_override if groups_override is not None else (cfg.get("key_groups") or [])
+        models = self.config.get("models") or {}
+        manual_map = (models.get("provider_model_map") or {}).get(provider) or {}
+        caps = (models.get("provider_model_capabilities") or {}).get(provider) or {}
+        canonical_map = caps.get("canonical_map") if isinstance(caps, dict) else {}
+        base_name = client_name or ""
+        if not base_name and isinstance(manual_map, dict):
+            for canon, r in manual_map.items():
+                if str(r or "").strip() == raw:
+                    base_name = str(canon)
+                    break
+        if not base_name and isinstance(canonical_map, dict):
+            for canon, r in canonical_map.items():
+                if str(r or "").strip() == raw:
+                    base_name = str(canon)
+                    break
+        if not base_name:
+            base_name = raw
+        raw_lower = raw.lower()
+        base_lower = base_name.lower()
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            prefix = str(g.get("alias_prefix") or "").strip()
+            suffix = str(g.get("alias_suffix") or "").strip()
+            if not (prefix or suffix) or not (g.get("key_ids") or []):
+                continue
+            disabled = {str(m).strip().lower() for m in (g.get("disabled_models") or []) if str(m or "").strip()}
+            if raw_lower in disabled or base_lower in disabled:
+                continue
+            candidate = f"{prefix}{base_name}{suffix}"
+            if candidate and candidate != base_name and candidate != raw:
+                return True
+        return False
+
+    def _write_group_aliases(self, overlay, provider, raw, rows, revision, new_model, hide_default, groups_override=None):
         providers = self.config["providers"]
         cfg = providers[provider]
         reserved = {row["alias"] for pcfg in providers.values() for row in pcfg.get("group_aliases") or []}
         if new_model in reserved:
             raise ConfigValidationError("Model name already used by a group")
-        if rows is None:
+        if rows is None and hide_default is None:
             return
-        if not isinstance(rows, list) or revision != self._revision:
+        if revision != self._revision:
             raise ConfigValidationError("Invalid or stale aliases. Reopen the model editor.")
-        reserved.difference_update(row["alias"] for row in cfg.get("group_aliases") or [] if row["raw_model"] == raw)
-        models = self.config.get("models") or {}
-        reserved.update([raw, new_model])
-        for field in ("routes", "client_model_map"):
-            reserved.update(models.get(field) or {})
-        for field in ("provider_model_map", "provider_model_variants"):
-            for mapping in (models.get(field) or {}).values():
-                reserved.update(mapping or {})
-        for caps in (models.get("provider_model_capabilities") or {}).values():
-            reserved.update(caps.get("canonical_map") or {})
-            reserved.update(caps.get("models") or [])
-        for pcfg in providers.values():
-            reserved.update(m.get("id") if isinstance(m, dict) else m for m in pcfg.get("static_models") or [])
-        kept = [row for row in cfg.get("group_aliases") or [] if row["raw_model"] != raw]
-        available = {g["id"] for g in cfg.get("key_groups") or []}
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ConfigValidationError("Expected group alias object")
-            gid, alias = row.get("group_id"), row.get("alias")
-            if not isinstance(gid, str) or gid not in available:
-                raise ConfigValidationError("Unknown or repeated group")
-            if not isinstance(alias, str) or not re.fullmatch(r"[\w./-]{1,128}", alias) or alias in reserved:
-                raise ConfigValidationError("Invalid or duplicate model alias")
-            available.remove(gid)
-            reserved.add(alias)
-            kept.append(dict(raw_model=raw, group_id=gid, alias=alias))
+        if rows is not None and not isinstance(rows, list):
+            raise ConfigValidationError("Invalid or stale aliases. Reopen the model editor.")
+        groups = groups_override if groups_override is not None else (cfg.get("key_groups") or [])
+        kept = list(cfg.get("group_aliases") or [])
+        if rows is not None:
+            reserved.difference_update(row["alias"] for row in kept if row["raw_model"] == raw)
+            models = self.config.get("models") or {}
+            reserved.update([raw, new_model])
+            for field in ("routes", "client_model_map"):
+                reserved.update(models.get(field) or {})
+            for field in ("provider_model_map", "provider_model_variants"):
+                for mapping in (models.get(field) or {}).values():
+                    reserved.update(mapping or {})
+            for caps in (models.get("provider_model_capabilities") or {}).values():
+                reserved.update(caps.get("canonical_map") or {})
+                reserved.update(caps.get("models") or [])
+            for pcfg in providers.values():
+                reserved.update(m.get("id") if isinstance(m, dict) else m for m in pcfg.get("static_models") or [])
+                for grp in pcfg.get("key_groups") or []:
+                    reserved.update(m.get("id") if isinstance(m, dict) else m for m in grp.get("static_models") or [])
+            kept = [row for row in kept if row["raw_model"] != raw]
+            available = {g["id"] for g in groups}
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ConfigValidationError("Expected group alias object")
+                gid, alias = row.get("group_id"), row.get("alias")
+                if not isinstance(gid, str) or gid not in available:
+                    raise ConfigValidationError("Unknown or repeated group")
+                if not isinstance(alias, str) or not re.fullmatch(r"[\w./-]{1,128}", alias) or alias in reserved:
+                    raise ConfigValidationError("Invalid or duplicate model alias")
+                available.remove(gid)
+                reserved.add(alias)
+                kept.append(dict(raw_model=raw, group_id=gid, alias=alias))
+        has_explicit_for_raw = any(row["raw_model"] == raw for row in kept)
+        has_any_alias_for_raw = has_explicit_for_raw or self._has_live_rule_alias_for_raw(
+            provider, raw, new_model, groups_override=groups
+        )
         hidden = set(cfg.get("hidden_defaults") or [])
         if hide_default is True:
-            if not rows:
+            if not has_any_alias_for_raw:
                 raise ConfigValidationError("Keep at least one client name")
             hidden.add(raw)
-        elif hide_default is False or not rows:
+        elif hide_default is False or (rows is not None and not has_any_alias_for_raw):
             hidden.discard(raw)
-        overlay.setdefault("providers", {}).setdefault(provider, {}).update(
-            group_aliases=kept, hidden_defaults=sorted(hidden))
+        prov_overlay = overlay.setdefault("providers", {}).setdefault(provider, {})
+        if rows is not None:
+            prov_overlay["group_aliases"] = kept
+        prov_overlay["hidden_defaults"] = sorted(hidden)
 
     def update_provider_model_mapping(
         self,
@@ -707,6 +905,7 @@ class RuntimeConfigManager:
         raw_model: str = "",
         old_model: str = "",
         group_aliases=None,
+        group_disabled=None,
         hide_default=None,
         revision=None,
         aliases_only=False,
@@ -718,17 +917,27 @@ class RuntimeConfigManager:
         raw_model_id = self._validate_model_id(raw_model) if str(raw_model or "").strip() else ""
         if new_model and not raw_model_id:
             raise ConfigValidationError("raw_model is required")
-        if aliases_only and group_aliases is None:
+        if aliases_only and group_aliases is None and group_disabled is None and hide_default is None:
             raise ConfigValidationError("group_aliases required")
+        if (group_aliases is not None or group_disabled is not None or hide_default is not None) and not raw_model_id:
+            raise ConfigValidationError("raw_model is required")
         if aliases_only:
             with self._locked_overlay() as overlay:
-                self._write_group_aliases(overlay, provider, raw_model_id, group_aliases, revision, new_model, hide_default)
+                groups_override = self._write_group_disabled(overlay, provider, raw_model_id, group_disabled, revision)
+                self._write_group_aliases(
+                    overlay, provider, raw_model_id, group_aliases, revision, new_model, hide_default,
+                    groups_override=groups_override,
+                )
             return self.config
         if not new_model and not old_model_id:
             raise ConfigValidationError("model or old_model is required")
 
         with self._locked_overlay() as overlay:
-            self._write_group_aliases(overlay, provider, raw_model_id, group_aliases, revision, new_model, hide_default)
+            groups_override = self._write_group_disabled(overlay, provider, raw_model_id, group_disabled, revision)
+            self._write_group_aliases(
+                overlay, provider, raw_model_id, group_aliases, revision, new_model, hide_default,
+                groups_override=groups_override,
+            )
             models = overlay.setdefault("models", {})
             if not isinstance(models, dict):
                 models = {}
