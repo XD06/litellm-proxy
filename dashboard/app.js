@@ -18970,9 +18970,56 @@
 				label: t("usage_stats.cost_priced")
 			};
 		}
+		function usageStatisticsDensePoints(payload) {
+			const rawPoints = Array.isArray(payload?.points) ? payload.points : [];
+			if (!rawPoints.length) return [];
+			const sorted = rawPoints.slice().sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
+			const step = Math.max(60, Number(payload?.bucket_s || (payload?.resolution === "hour" ? 3600 : 86400)));
+			const firstStart = Number(sorted[0].start || 0);
+			const lastStart = Number(sorted[sorted.length - 1].start || firstStart);
+			if (!Number.isFinite(firstStart) || firstStart <= 0) return sorted;
+			const alignOffset = (firstStart % step + step) % step;
+			const alignFloor = (ts) => Math.floor((ts - alignOffset) / step) * step + alignOffset;
+			const rangeStartRaw = Number(payload?.range?.start || 0);
+			const rangeEndRaw = Number(payload?.range?.end || 0);
+			const statsStartRaw = Number(payload?.statistics_started_at || 0);
+			const isHour = payload?.resolution === "hour" || step <= 3600;
+			let effectiveStart = rangeStartRaw > 0 ? rangeStartRaw : firstStart;
+			if (!isHour && statsStartRaw > 0 && effectiveStart < statsStartRaw) effectiveStart = statsStartRaw;
+			const gridStart = Math.min(firstStart, alignFloor(effectiveStart));
+			const gridEnd = Math.max(lastStart, rangeEndRaw > 0 ? alignFloor(rangeEndRaw) : lastStart);
+			const count = Math.floor((gridEnd - gridStart) / step) + 1;
+			const emptyPoint = (ts) => ({
+				start: ts,
+				requests: 0,
+				success: 0,
+				failed: 0,
+				recovered: 0,
+				usage: {},
+				cost: {},
+				latency: {}
+			});
+			if (count >= 2 && count <= 200) {
+				const byStart = /* @__PURE__ */ new Map();
+				sorted.forEach((pt) => byStart.set(alignFloor(Number(pt.start || 0)), pt));
+				const dense = [];
+				for (let i = 0; i < count; i += 1) {
+					const ts = gridStart + i * step;
+					dense.push(byStart.get(ts) || emptyPoint(ts));
+				}
+				return dense;
+			}
+			if (sorted.length === 1) return [
+				emptyPoint(firstStart - step),
+				sorted[0],
+				emptyPoint(firstStart + step)
+			];
+			return sorted;
+		}
 		function kettuMiniSparklineSvg(values) {
 			const clean = (Array.isArray(values) ? values : []).map((v) => Math.max(0, Number(v || 0)));
 			if (!clean.length || !clean.some((v) => v > 0)) return "";
+			const minBars = 12;
 			const maxBars = 14;
 			let bars = clean;
 			if (clean.length > maxBars) {
@@ -18984,17 +19031,24 @@
 					for (let j = s; j < e; j += 1) sum += clean[j];
 					bars.push(sum / (e - s));
 				}
-			}
+			} else if (clean.length < minBars) bars = Array.from({ length: minBars - clean.length }, () => 0).concat(clean);
 			const maxV = Math.max(1e-9, ...bars);
 			const w = 78;
 			const h = 28;
 			const gap = 2;
-			const bw = Math.max(2.5, (w - gap * (bars.length - 1)) / bars.length);
+			const bw = Math.min(5, Math.max(2.5, (w - gap * (bars.length - 1)) / bars.length));
+			const totalW = bars.length * bw + (bars.length - 1) * gap;
+			const offsetX = Math.max(0, w - totalW);
+			let lastActiveIdx = -1;
+			for (let i = bars.length - 1; i >= 0; i -= 1) if (bars[i] > 0) {
+				lastActiveIdx = i;
+				break;
+			}
 			return `<svg class="kettu-kpi-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true">${bars.map((v, idx) => {
-				const bh = v > 0 ? Math.max(2.5, v / maxV * (h - 2)) : 1.5;
-				const x = idx * (bw + gap);
+				const bh = v > 0 ? Math.max(3, v / maxV * (h - 2)) : 1.5;
+				const x = offsetX + idx * (bw + gap);
 				const y = h - bh;
-				const isLast = idx === bars.length - 1 && v > 0;
+				const isLast = idx === lastActiveIdx;
 				return `<rect x="${svgNum(x)}" y="${svgNum(y)}" width="${svgNum(bw)}" height="${svgNum(bh)}" rx="1.2" class="kettu-spark-bar${isLast ? " is-last" : ""}"></rect>`;
 			}).join("")}</svg>`;
 		}
@@ -19023,7 +19077,7 @@
 			const avgPerM = tokensKnown ? Math.round(knownUsd / Number(usage.total_tokens) * 1e6 * 100) / 100 : 0;
 			const avgTokensPerReq = requestCount > 0 && tokensKnown ? Math.round(Number(usage.total_tokens) / requestCount) : 0;
 			const rangeTag = usageStatisticsRangeLabel(payload.range?.name || state.usageStatisticsRange);
-			const tsPoints = Array.isArray(state.data.usageStatistics?.timeseries?.points) ? state.data.usageStatistics.timeseries.points : [];
+			const tsPoints = usageStatisticsDensePoints(state.data.usageStatistics?.timeseries);
 			const sparkTokens = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.usage?.total_tokens || 0)));
 			const sparkReqs = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.requests || 0)));
 			const sparkCost = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.cost?.known_usd || 0)));
@@ -19179,7 +19233,8 @@
 				if (!state.usageStatisticsLoading) updateDOM(target, `<div class="empty pad">${escapeHtml(t("usage_stats.empty_series"))}</div>`);
 				return;
 			}
-			const points = Array.isArray(payload.points) ? payload.points : [];
+			const rawPoints = Array.isArray(payload.points) ? payload.points : [];
+			const points = usageStatisticsDensePoints(payload);
 			const metric = payload.metric || state.usageStatisticsMetric || "tokens";
 			target.setAttribute("data-rendered-metric", metric);
 			const series = usageStatisticsMetricSeries(metric).map((definition) => ({
@@ -19192,7 +19247,7 @@
 				subtitle.textContent = t("usage_stats.chart_context", {
 					range: usageStatisticsRangeLabel(payload.range?.name || state.usageStatisticsRange) + (dataFrom ? ` · ${t("usage_stats.data_from", { date: usageStatisticsShortDate(dataFrom) })}` : ""),
 					resolution: payload.resolution === "hour" ? t("usage_stats.hourly") : t("usage_stats.daily"),
-					count: fmtInt(points.length)
+					count: fmtInt(rawPoints.length)
 				});
 			}
 			if (!points.length || !series.some((definition) => definition.values.some((value) => value > 0))) {
@@ -19273,14 +19328,15 @@
 			const peakSeriesYVal = Math.max(...series.map((d) => d.values[peakIndex] || 0));
 			peakSeriesVal = bucketTotals[peakIndex] || 0;
 			const peakCallout = peakSeriesVal > 0 && points[peakIndex] ? `<text class="usage-statistics-peak-label" x="${svgNum(Math.max(pad.left + 28, Math.min(width - pad.right - 28, xFor(peakIndex))))}" y="${svgNum(Math.max(14, yFor(peakSeriesYVal) - 8))}" text-anchor="middle">${escapeHtml(formatUsageStatisticsMetric(metric, peakSeriesVal))}</text>` : "";
-			const avgLineY = avgBucket > 0 && avgBucket <= maxValue ? yFor(avgBucket) : null;
+			const avgLineY = activeBuckets.length >= 2 && avgBucket > 0 && avgBucket <= maxValue ? yFor(avgBucket) : null;
 			const avgReferenceLine = avgLineY !== null ? `<line class="usage-statistics-avg-line" x1="${pad.left}" y1="${svgNum(avgLineY)}" x2="${width - pad.right}" y2="${svgNum(avgLineY)}"></line>` : "";
+			const seriesDots = activeBuckets.length <= 4 ? seriesGeometry.map(({ definition, linePoints }) => linePoints.map((pt, idx) => definition.values[idx] > 0 ? `<circle cx="${svgNum(pt.x)}" cy="${svgNum(pt.y)}" r="3.5" fill="#ffffff" stroke="${definition.color}" stroke-width="2"></circle>` : "").join("")).join("") : "";
 			const isZh = getLang() === "zh";
 			const peakLabel = points[peakIndex] ? `${isZh ? "最忙" : "Peak"} ${usageStatisticsAxisDate(points[peakIndex].start, payload.resolution)} · ${formatUsageStatisticsMetric(metric, bucketTotals[peakIndex])}` : "";
-			const avgLabel = avgBucket > 0 ? `${isZh ? "均值" : "Avg"} ${formatUsageStatisticsMetric(metric, avgBucket)}` : "";
+			const avgLabel = activeBuckets.length >= 2 && avgBucket > 0 ? `${isZh ? "均值" : "Avg"} ${formatUsageStatisticsMetric(metric, avgBucket)}` : "";
 			const activeCountLabel = isZh ? `${points.length} 个区间中有 ${activeBuckets.length} 个有数据` : `${activeBuckets.length} / ${points.length} active buckets`;
 			updateDOM(target, `
-          <div class="usage-statistics-legend">${series.map((definition) => `<span><i style="--series-color:${definition.color}"></i>${escapeHtml(definition.label)}</span>`).join("")}${avgBucket > 0 ? `<span class="usage-statistics-legend-avg"><i></i>${escapeHtml(isZh ? "均值" : "Average")}</span>` : ""}</div>
+          <div class="usage-statistics-legend">${series.map((definition) => `<span><i style="--series-color:${definition.color}"></i>${escapeHtml(definition.label)}</span>`).join("")}${avgLineY !== null ? `<span class="usage-statistics-legend-avg"><i></i>${escapeHtml(isZh ? "均值" : "Average")}</span>` : ""}</div>
           <div class="usage-statistics-chart-canvas">
             <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(t("usage_stats.chart_aria", { metric }))}">
               <defs>${gradientDefs}</defs>
@@ -19289,6 +19345,7 @@
               <g>${seriesAreas}</g>
               ${avgReferenceLine}
               <g>${seriesLines}</g>
+              ${seriesDots ? `<g>${seriesDots}</g>` : ""}
               ${peakCallout}
               <g>${inspection}</g>
             </svg>
