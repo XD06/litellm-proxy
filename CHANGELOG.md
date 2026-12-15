@@ -7,6 +7,11 @@
 ## [未发布]
 
 ### 优化
+- **控制台概览可视化、用量统计重构与全站响应式打磨**（[index.html](dashboard/index.html)、[app.js](dashboard_src/src/app.js)、[styles.css](dashboard_src/src/styles.css)）：
+  - **概览页微视觉增强**：前 3 张 KPI 卡（Token 总量 / 成功率 / 首字节延迟）新增轻量内联 SVG 迷你柱状趋势动画（`kettu-kpi-spark`），第 4 张（可用 API Key 槽位）新增线性可用率进度条（`kettu-kpi-bar`）；「模型用量排行」左侧 `#1..#5` 排名徽章替换为模型品牌图标（`modelBrandIconMarkup`），保持原有纯白简约卡片基调。
+  - **配置与统计「使用统计」重构**：在原有 `#fafafb` 页面底色与 `#ffffff` 边框白卡上，重构为 4 联 KPI 顶栏（含迷你柱状趋势与缓存占比进度条）+ 62/38 双列「时序使用趋势 + 环形图与四列下钻明细」+ 62/38 底栏「近 36 周暖橙活动热力图（活跃天数 / 日均 / 当前与最长连续天数 / 最活跃星期）+ 按星期/按小时珊瑚柱分布」；热力图窄屏下采用固定最小列宽、左侧星期列 `sticky` 固定并首次渲染异步滚至最新周（零同步回流、不劫持手动滚动）。
+  - **全站 Header 统一与桌面端侧栏收口**：统一全部 7 个页面的 `*-page-head` 标题与副标题字体族、字号、字重与行高（桌面 `24px/32px 700 Inter` + `12px/18px`、平板 `21px/28px`、移动端 `19px/25px`）；隐藏左侧边栏底部「自动刷新」开关区块（保留 DOM 节点与轮询能力），将底部状态栏（`Updated ... EN`）稳固锚定在侧栏最底部。
+  - **平板端（`≤ 1080px`）与移动端（`≤ 760px`）左右可折叠侧边栏与逐页调优**：将原顶部堆叠导航改为固定窄图标侧栏（可展开抽屉 + 遮罩层）；修复平板端请求表横向溢出、路由策略页四张卡片宽度与表面样式不统一及窄屏并排挤压、移动端概览趋势图留白与失败原因被截断、配置统计工具栏右侧裁切等问题。
 - **百倍级全栈响应、并发防竞态与存储优化**（[model_registry.py](model_registry.py)、[sse2json.py](sse2json.py)、[admin_routes.py](admin_routes.py)、[observability.py](observability.py)、[history_store.py](history_store.py)、[api.js](dashboard_src/src/api.js)、[app.js](dashboard_src/src/app.js)）：
   - **根治 `/v1/models` 与配置保存 6s–20s+ 卡顿/超时（~900x 提速）**：`rebuild_models_union_snapshot()` 此前在循环内对每个模型重复调用无 `alias_table` 的 `default_hidden()` 与 `_manual_raw_claims()`，在 104 供应商 / 5,500+ 模型规模下单次阻塞 GIL 约 `5,943 ms`；现一次性预计算 `alias_table` / `group_by_kid` / `manual_claims`、跳过无分组/无禁用/无映射供应商的逐模型函数调用、复用 `configured_model_ids`、`resolve_group_alias_table` 在无批量前后缀规则时跳过全库保留集扫描，并为 `models_from_capabilities()` 引入 `_union_rebuild_lock` 单飞锁，同等规模耗时降至 **`6.66 ms`**；`/v1/models` 补加 `Cache-Control: no-store` 确保别名改动即时生效。
   - **后端并发保护、非阻塞保存与预压缩字节缓存**：`_apply_runtime_config()` 加 `_RUNTIME_CONFIG_APPLY_LOCK` 串行化热重载、能力字典由 `copy.deepcopy`（~109 ms）改为浅拷贝、Admin HTTP 写接口通过 `defer_state_save=True` 异步防抖落盘且在重载前先 `bump_models_version()`（并移除 `admin_routes.py` 重复 union 重建）；`_start_state_autosave()` 仅在状态/版本实际变化时写入 `router_state.json`，消除空闲期每分钟重复写 1.6 MB 造成的磁盘 I/O 风暴；新增 `_resp_json_cached()` 预缓存 JSON 字节、Gzip 压缩体与 ETag，使 `/-/admin/models/capabilities`（1.13 MB）、`/-/admin/config`、`/-/admin/config/overlay`、`/-/admin/provider-activity` 与 `/v1/models` 的缓存命中及 `304 Not Modified` 响应不再重复构建快照与压缩。

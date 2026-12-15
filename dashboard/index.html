@@ -12,7 +12,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
-    <link rel="stylesheet" href="/-/dashboard/styles.css?v=20261003-mobile-e-01" />
+    <link rel="stylesheet" href="/-/dashboard/styles.css?v=20261216-hybrid-01" />
   </head>
   <body class="is-auth-checking">
     <a class="skip-link" href="#mainContent" data-i18n="a11y.skip_content">Skip to content</a>
@@ -47,10 +47,13 @@
       <aside class="sidebar">
         <div class="brand">
           <div class="brand-mark">LP</div>
-          <div>
+          <div class="brand-copy">
             <div class="brand-title" data-i18n="app.title">Proxy Console</div>
             <div class="brand-subtitle" data-i18n="app.subtitle">Runtime operations</div>
           </div>
+          <button id="sidebarRailToggle" class="sidebar-rail-toggle" type="button" aria-label="Toggle navigation" aria-expanded="false" title="Expand navigation">
+            <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 6l6 6-6 6"></path></svg>
+          </button>
         </div>
         <nav id="sectionNav" class="nav" aria-label="Console sections">
           <button class="nav-item is-active" data-view="overview" data-i18n="nav.overview">Overview</button>
@@ -73,6 +76,7 @@
           <button id="langToggleButton" class="lang-toggle-link" type="button" title="Switch language">zh / 中</button>
         </div>
       </aside>
+      <div id="sidebarRailBackdrop" class="sidebar-rail-backdrop" hidden></div>
 
       <main id="mainContent" class="workspace" tabindex="-1">
         <header class="topbar">
@@ -489,6 +493,7 @@
                   <div id="usageStatisticsNotice" class="usage-statistics-notice" aria-live="polite"></div>
                   <div id="usageStatisticsSummary" class="usage-statistics-summary" aria-live="polite" aria-busy="false"><div class="empty pad" data-i18n="usage_stats.open_tab">Open this tab to load usage statistics.</div></div>
 
+                  <div class="usage-statistics-kettu-split">
                   <section class="usage-statistics-chart-shell">
                     <div class="usage-statistics-section-head">
                       <div><h3 data-i18n="usage_stats.trend">Usage trend</h3><p id="usageStatisticsChartSubtitle"></p></div>
@@ -512,6 +517,9 @@
                     </div>
                     <div id="usageStatisticsBreakdown" class="usage-statistics-breakdown" aria-live="polite" aria-busy="false"></div>
                   </section>
+                  </div>
+
+                  <div id="usageStatisticsActivityRow" class="usage-statistics-kettu-activity" aria-live="polite"></div>
 
                   <details class="usage-statistics-data-management">
                     <summary data-i18n="usage_stats.data_management">Statistics data management</summary>
@@ -1058,6 +1066,6 @@
       </aside>
     </div>
 
-    <script src="/-/dashboard/app.js?v=20261003-mobile-e-01" defer></script>
+    <script src="/-/dashboard/app.js?v=20261216-hybrid-01" defer></script>
   </body>
 </html>

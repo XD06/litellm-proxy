@@ -12650,14 +12650,19 @@
 			const providerPct = providerCount ? providerAvailable / providerCount : 0;
 			const keyPct = keyTotal ? keyUsable / keyTotal : 0;
 			const healthTone = providerPct >= .9 && keyPct >= .9 ? "ok" : providerPct >= .5 && keyPct >= .5 ? "warn" : providerPct > 0 && keyPct > 0 ? "soft" : "bad";
+			const tsBuckets = Array.isArray(state.data.timeseries?.buckets) ? state.data.timeseries.buckets : [];
+			const sparkTokens = kettuMiniSparklineSvg(tsBuckets.map((b) => Number(b.total_tokens || b.usage?.total_tokens || 0)));
+			const sparkReqs = kettuMiniSparklineSvg(tsBuckets.map((b) => Number(b.requests || 0)));
+			const sparkLat = kettuMiniSparklineSvg(latencySamples.length ? latencySamples : tsBuckets.map((b) => Number(b.avg_first_event_ms || b.avg_latency_ms || 0)));
+			const keyBarHtml = keyTotal > 0 ? `<span class="kettu-kpi-bar" aria-hidden="true"><i class="tone-${escapeHtml(healthTone === "bad" ? "danger" : healthTone === "soft" ? "warning" : healthTone === "warn" ? "info" : "success")}" style="width:${svgNum(keyPct * 100)}%"></i></span>` : "";
 			updateDOM(target, `
-      ${overviewMetricCard(t("traffic.total_tokens"), fmtTokenCount(usage.total_tokens), `${fmtTokenCount(usage.input_tokens)} ${t("traffic.input")} · ${fmtTokenCount(usage.output_tokens)} ${t("traffic.output")}`, "compat", "layers", `${fmtInt(usage.total_tokens)} ${t("traffic.tokens")}`, `${fmtInt(usage.input_tokens)} ${t("traffic.input")} · ${fmtInt(usage.output_tokens)} ${t("traffic.output")}`, "token", "token")}
-      ${overviewMetricCard(t("kpi.success_rate"), fmtPct(successRate), `${fmtInt(displaySuccess)} ${t("metric.success")} / ${fmtInt(displayFailed)} ${t("traffic.failed")}`, successRate >= .98 ? "success" : successRate >= .95 ? "info" : successRate >= .85 ? "warning" : "danger", "check-circle", "", "", "percent", "success")}
-      ${overviewMetricCard(t("kpi.first_byte"), latestLatency === null ? "-" : fmtMs(latestLatency), avgLatency === null ? t("kpi.no_samples") : `avg ${fmtMs(avgLatency)} / max ${fmtMs(maxLatency)}`, toneForLatency(avgLatency || latestLatency || 0), "zap", "", "", "latency")}
-      ${overviewMetricCard(t("kpi.active_keys"), `${fmtInt(keyUsable)}/${fmtInt(keyTotal)}`, `${fmtInt(providerAvailable)}/${fmtInt(providerCount)} ${t("metric.providers")}`, healthTone === "bad" ? "danger" : healthTone === "soft" ? "warning" : healthTone === "warn" ? "info" : "success", "key-round", "", "", "ratio", "key")}
+      ${overviewMetricCard(t("traffic.total_tokens"), fmtTokenCount(usage.total_tokens), `${fmtTokenCount(usage.input_tokens)} ${t("traffic.input")} · ${fmtTokenCount(usage.output_tokens)} ${t("traffic.output")}`, "compat", "layers", `${fmtInt(usage.total_tokens)} ${t("traffic.tokens")}`, `${fmtInt(usage.input_tokens)} ${t("traffic.input")} · ${fmtInt(usage.output_tokens)} ${t("traffic.output")}`, "token", "token", sparkTokens)}
+      ${overviewMetricCard(t("kpi.success_rate"), fmtPct(successRate), `${fmtInt(displaySuccess)} ${t("metric.success")} / ${fmtInt(displayFailed)} ${t("traffic.failed")}`, successRate >= .98 ? "success" : successRate >= .95 ? "info" : successRate >= .85 ? "warning" : "danger", "check-circle", "", "", "percent", "success", sparkReqs)}
+      ${overviewMetricCard(t("kpi.first_byte"), latestLatency === null ? "-" : fmtMs(latestLatency), avgLatency === null ? t("kpi.no_samples") : `avg ${fmtMs(avgLatency)} / max ${fmtMs(maxLatency)}`, toneForLatency(avgLatency || latestLatency || 0), "zap", "", "", "latency", "plain", sparkLat)}
+      ${overviewMetricCard(t("kpi.active_keys"), `${fmtInt(keyUsable)}/${fmtInt(keyTotal)}`, `${fmtInt(providerAvailable)}/${fmtInt(providerCount)} ${t("metric.providers")}`, healthTone === "bad" ? "danger" : healthTone === "soft" ? "warning" : healthTone === "warn" ? "info" : "success", "key-round", "", "", "ratio", "key", keyBarHtml)}
     `);
 		}
-		function overviewMetricCard(label, value, hint, tone, icon, valueTitle = "", hintTitle = "", valueKind = "plain", hintKind = "plain") {
+		function overviewMetricCard(label, value, hint, tone, icon, valueTitle = "", hintTitle = "", valueKind = "plain", hintKind = "plain", extraVisual = "") {
 			const safeTone = [
 				"compat",
 				"success",
@@ -12674,7 +12679,10 @@
           <span class="metric-label">${escapeHtml(label)}</span>
           <span class="metric-icon tone-${escapeHtml(safeTone)}">${iconSvg(icon || "activity")}</span>
         </span>
-        <strong class="metric-val metric-val-${escapeHtml(valueKind)}"${valueTitle ? ` title="${escapeHtml(valueTitle)}"` : ""}>${overviewMetricValue(value, valueKind)}</strong>
+        <span class="metric-val-row">
+          <strong class="metric-val metric-val-${escapeHtml(valueKind)}"${valueTitle ? ` title="${escapeHtml(valueTitle)}"` : ""}>${overviewMetricValue(value, valueKind)}</strong>
+          ${extraVisual || ""}
+        </span>
         <small class="metric-sub metric-sub-${escapeHtml(hintKind)}"${hintTitle ? ` title="${escapeHtml(hintTitle)}"` : ""}>${overviewMetricHint(hint, safeTone, hintKind)}</small>
       </button>
     `;
@@ -13530,7 +13538,7 @@
 				const callPct = Math.max(3, Number(row.calls || 0) / max * 100);
 				return `
             <div class="usage-row usage-model-row">
-              <span class="usage-rank usage-rank-tile">#${fmtInt(row.rank || 0)}</span>
+              <span class="usage-rank usage-rank-tile usage-rank-brand" title="#${fmtInt(row.rank || 0)} · ${escapeHtml(row.label)}">${modelBrandIconMarkup(row.label, iconSvg("boxes"))}</span>
               <div class="usage-row-head">
                 <strong class="mono" title="${escapeHtml(row.label)}">
                   <span class="usage-model-name">${escapeHtml(row.label)}</span>
@@ -18962,13 +18970,33 @@
 				label: t("usage_stats.cost_priced")
 			};
 		}
-		function usageMiniCard(icon, label, value, tone, text) {
-			return `
-      <article class="usage-mini-card tone-${escapeHtml(tone)}">
-        <span class="usage-mini-icon">${iconSvg(icon)}</span>
-        <span class="usage-mini-copy"><small>${escapeHtml(label)}</small><strong>${escapeHtml(text)}</strong></span>
-      </article>
-    `;
+		function kettuMiniSparklineSvg(values) {
+			const clean = (Array.isArray(values) ? values : []).map((v) => Math.max(0, Number(v || 0)));
+			if (!clean.length || !clean.some((v) => v > 0)) return "";
+			const maxBars = 14;
+			let bars = clean;
+			if (clean.length > maxBars) {
+				bars = [];
+				for (let i = 0; i < maxBars; i += 1) {
+					const s = Math.floor(i * clean.length / maxBars);
+					const e = Math.max(s + 1, Math.floor((i + 1) * clean.length / maxBars));
+					let sum = 0;
+					for (let j = s; j < e; j += 1) sum += clean[j];
+					bars.push(sum / (e - s));
+				}
+			}
+			const maxV = Math.max(1e-9, ...bars);
+			const w = 78;
+			const h = 28;
+			const gap = 2;
+			const bw = Math.max(2.5, (w - gap * (bars.length - 1)) / bars.length);
+			return `<svg class="kettu-kpi-spark" viewBox="0 0 ${w} ${h}" aria-hidden="true">${bars.map((v, idx) => {
+				const bh = v > 0 ? Math.max(2.5, v / maxV * (h - 2)) : 1.5;
+				const x = idx * (bw + gap);
+				const y = h - bh;
+				const isLast = idx === bars.length - 1 && v > 0;
+				return `<rect x="${svgNum(x)}" y="${svgNum(y)}" width="${svgNum(bw)}" height="${svgNum(bh)}" rx="1.2" class="kettu-spark-bar${isLast ? " is-last" : ""}"></rect>`;
+			}).join("")}</svg>`;
 		}
 		function renderUsageStatisticsSummary() {
 			const payload = state.data.usageStatistics?.summary;
@@ -18988,43 +19016,42 @@
 			const successCount = Number(summary.success || 0);
 			const failedCount = Number(summary.failed || 0);
 			const successRate = Math.max(0, Math.min(1, Number(summary.success_rate || 0)));
+			const cacheRate = Math.max(0, Math.min(1, Number(summary.cache_rate || 0)));
 			const tokensKnown = Number(usage.total_tokens || 0) > 0;
 			const tokenShare = (value) => `${svgNum(Math.max(0, Number(value || 0)) / total * 100)}%`;
 			const knownUsd = Number(cost.known_usd || 0);
-			const pricedShare = knownUsd > 0 ? Number(cost.priced_usd || 0) / knownUsd * 100 : 0;
-			const estimatedShare = knownUsd > 0 ? Number(cost.estimated_usd || 0) / knownUsd * 100 : 0;
 			const avgPerM = tokensKnown ? Math.round(knownUsd / Number(usage.total_tokens) * 1e6 * 100) / 100 : 0;
+			const avgTokensPerReq = requestCount > 0 && tokensKnown ? Math.round(Number(usage.total_tokens) / requestCount) : 0;
+			const rangeTag = usageStatisticsRangeLabel(payload.range?.name || state.usageStatisticsRange);
+			const tsPoints = Array.isArray(state.data.usageStatistics?.timeseries?.points) ? state.data.usageStatistics.timeseries.points : [];
+			const sparkTokens = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.usage?.total_tokens || 0)));
+			const sparkReqs = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.requests || 0)));
+			const sparkCost = kettuMiniSparklineSvg(tsPoints.map((p) => Number(p.cost?.known_usd || 0)));
 			updateDOM(target, `
-      <div class="usage-hero-grid">
+      <div class="usage-hero-grid is-kettu-4">
         <article class="usage-hero-card tone-tokens">
-          <div class="usage-hero-head"><span class="usage-hero-label">${iconSvg("layers")}${escapeHtml(t("usage_stats.hero_tokens"))}</span><span class="usage-hero-exact mono">${escapeHtml(tokensKnown ? `${fmtInt(usage.total_tokens)} Tokens` : "—")}</span></div>
-          <div class="usage-hero-value"><strong>${escapeHtml(tokensKnown ? fmtTokenCount(usage.total_tokens) : "—")}</strong><span class="usage-hero-tag">${iconSvg("activity")}${escapeHtml(t("usage_stats.upstream_consumption"))}</span></div>
-          <div class="usage-hero-bar" role="img" aria-label="${escapeHtml(`${t("tokens.uncached")} ${fmtTokenCount(usage.uncached_input_tokens)} · ${t("tokens.cached")} ${fmtTokenCount(usage.cached_input_tokens)} · ${t("tokens.output")} ${fmtTokenCount(usage.output_tokens)}`)}"><i class="seg-input" style="width:${tokenShare(usage.uncached_input_tokens)}"></i><i class="seg-cache" style="width:${tokenShare(usage.cached_input_tokens)}"></i><i class="seg-write" style="width:${tokenShare(usage.cache_write_tokens)}"></i><i class="seg-output" style="width:${tokenShare(usage.output_tokens)}"></i></div>
-          <div class="usage-hero-foot mono"><span>${escapeHtml(t("usage_stats.input_share", { pct: fmtPct(usage.uncached_input_tokens / total) }))}</span><span class="tone-success-text">${escapeHtml(t("usage_stats.cache_share", { pct: fmtPct(usage.cached_input_tokens / total) }))}</span><span>${escapeHtml(t("usage_stats.output_share", { pct: fmtPct(usage.output_tokens / total) }))}</span></div>
+          <div class="usage-hero-head"><span class="usage-hero-label">${iconSvg("layers")}${escapeHtml(t("usage_stats.hero_tokens"))}</span><span class="usage-hero-scope">${escapeHtml(rangeTag)}</span></div>
+          <div class="usage-hero-value"><strong>${escapeHtml(tokensKnown ? fmtTokenCount(usage.total_tokens) : "—")}</strong>${sparkTokens || `<span class="usage-hero-exact">${escapeHtml(tokensKnown ? fmtInt(usage.total_tokens) : "")}</span>`}</div>
+          <div class="usage-hero-foot"><span>${escapeHtml(t("usage_stats.input_share", { pct: fmtPct(usage.uncached_input_tokens / total) }))}</span><span>${escapeHtml(t("usage_stats.output_share", { pct: fmtPct(usage.output_tokens / total) }))}</span></div>
         </article>
         <article class="usage-hero-card tone-requests">
           <div class="usage-hero-head"><span class="usage-hero-label">${iconSvg("arrow-right-left")}${escapeHtml(t("usage_stats.hero_requests"))}</span><span class="usage-hero-rate">${escapeHtml(fmtPct(successRate))}</span></div>
-          <div class="usage-hero-value"><strong>${escapeHtml(fmtInt(requestCount))}</strong><span class="usage-hero-sub">${escapeHtml(t("usage_stats.requests_count_value", { count: fmtInt(successCount) }))}</span></div>
-          <div class="usage-hero-bar" role="img" aria-label="${escapeHtml(`${t("usage_stats.success")} ${fmtInt(successCount)} · ${t("usage_stats.failed_requests")} ${fmtInt(failedCount)}`)}"><i class="seg-success" style="width:${svgNum(successRate * 100)}%"></i><i class="seg-failed" style="width:${svgNum(Math.max(0, 100 - successRate * 100))}%"></i></div>
-          <div class="usage-hero-foot mono"><span class="tone-success-text">${escapeHtml(t("usage_stats.hero_success_count", { n: fmtInt(successCount) }))}</span><span class="tone-warning-text">${escapeHtml(t("usage_stats.hero_failed_count", { n: fmtInt(failedCount) }))}</span></div>
+          <div class="usage-hero-value"><strong>${escapeHtml(fmtInt(requestCount))}</strong>${sparkReqs || `<span class="usage-hero-sub">${escapeHtml(avgTokensPerReq > 0 ? `${fmtTokenCount(avgTokensPerReq)}/req` : "")}</span>`}</div>
+          <div class="usage-hero-foot"><span class="tone-success-text">${escapeHtml(t("usage_stats.hero_success_count", { n: fmtInt(successCount) }))}</span><span class="${avgTokensPerReq > 0 ? "" : failedCount > 0 ? "tone-warning-text" : ""}">${escapeHtml(avgTokensPerReq > 0 ? `${fmtTokenCount(avgTokensPerReq)}/req` : t("usage_stats.hero_failed_count", { n: fmtInt(failedCount) }))}</span></div>
         </article>
         <article class="usage-hero-card tone-cost">
           <div class="usage-hero-head"><span class="usage-hero-label">${iconSvg("dollar")}${escapeHtml(t("usage_stats.hero_cost"))}</span><span class="usage-hero-cost-status tone-${escapeHtml(costStatus.tone)}">${iconSvg(costStatus.icon)}${escapeHtml(costStatus.label)}</span></div>
-          <div class="usage-hero-value"><strong>${escapeHtml(fmtCost3(knownUsd))}</strong><span class="usage-hero-sub mono">USD</span></div>
-          <div class="usage-hero-bar" role="img" aria-label="${escapeHtml(`${t("cost.priced")} ${fmtCost(Number(cost.priced_usd || 0))} · ${t("cost.estimated")} ${fmtCost(Number(cost.estimated_usd || 0))}`)}"><i class="seg-priced" style="width:${svgNum(pricedShare)}%"></i><i class="seg-estimated" style="width:${svgNum(estimatedShare)}%"></i></div>
-          <div class="usage-hero-foot mono"><span>${escapeHtml(t("usage_stats.cost_counts", {
+          <div class="usage-hero-value"><strong>${escapeHtml(fmtCost3(knownUsd))}</strong>${sparkCost || `<span class="usage-hero-sub">USD</span>`}</div>
+          <div class="usage-hero-foot"><span>${escapeHtml(t("usage_stats.cost_counts", {
 				priced: fmtInt(Number(statuses.priced || 0)),
 				estimated: fmtInt(Number(statuses.estimated || 0))
 			}))}</span><span>${escapeHtml(t("usage_stats.avg_per_1m", { cost: fmtCost(avgPerM) }))}</span></div>
         </article>
-      </div>
-      <div class="usage-mini-grid">
-        ${usageMiniCard("arrow-down", t("tokens.uncached"), usage.uncached_input_tokens, "info", fmtTokenCount(usage.uncached_input_tokens))}
-        ${usageMiniCard("layers", t("tokens.cached"), usage.cached_input_tokens, "cache", fmtTokenCount(usage.cached_input_tokens))}
-        ${usageMiniCard("boxes", t("tokens.cache_write"), usage.cache_write_tokens, "warning", fmtTokenCount(usage.cache_write_tokens))}
-        ${usageMiniCard("arrow-up", t("tokens.output"), usage.output_tokens, "compat", fmtTokenCount(usage.output_tokens))}
-        ${usageMiniCard("brain", t("tokens.reasoning"), usage.reasoning_tokens, "reasoning", fmtTokenCount(usage.reasoning_tokens))}
-        ${usageMiniCard("zap", t("model_usage.cache_rate"), summary.cache_rate, "success", fmtPct(summary.cache_rate || 0))}
+        <article class="usage-hero-card tone-cache">
+          <div class="usage-hero-head"><span class="usage-hero-label">${iconSvg("zap")}${escapeHtml(t("model_usage.cache_rate"))}</span><span class="usage-hero-scope">${escapeHtml(t("usage_stats.upstream_consumption"))}</span></div>
+          <div class="usage-hero-value is-cache-row"><strong>${escapeHtml(fmtPct(cacheRate))}</strong><div class="usage-hero-bar is-inline" role="img" aria-label="${escapeHtml(`${t("tokens.uncached")} ${fmtTokenCount(usage.uncached_input_tokens)} · ${t("tokens.cached")} ${fmtTokenCount(usage.cached_input_tokens)} · ${t("tokens.output")} ${fmtTokenCount(usage.output_tokens)}`)}"><i class="seg-input" style="width:${tokenShare(usage.uncached_input_tokens)}"></i><i class="seg-cache" style="width:${tokenShare(usage.cached_input_tokens)}"></i><i class="seg-write" style="width:${tokenShare(usage.cache_write_tokens)}"></i><i class="seg-output" style="width:${tokenShare(usage.output_tokens)}"></i></div></div>
+          <div class="usage-hero-foot"><span class="tone-success-text">${escapeHtml(`${t("tokens.cached")} ${fmtTokenCount(usage.cached_input_tokens)}`)}</span><span>${escapeHtml(`${t("tokens.cache_write")} ${fmtTokenCount(usage.cache_write_tokens)}`)}</span></div>
+        </article>
       </div>
     `);
 		}
@@ -19173,12 +19200,12 @@
 				return;
 			}
 			const width = Math.max(640, Math.min(2600, Math.round(target.clientWidth || 1e3)));
-			const height = 232;
+			const height = 296;
 			const pad = {
-				top: 24,
+				top: 26,
 				right: 24,
-				bottom: 42,
-				left: 62
+				bottom: 38,
+				left: 56
 			};
 			const plotW = width - pad.left - pad.right;
 			const plotH = height - pad.top - pad.bottom;
@@ -19199,9 +19226,9 @@
 					area: path ? `${path} L ${svgNum(linePoints[linePoints.length - 1].x)} ${svgNum(pad.top + plotH)} L ${svgNum(linePoints[0].x)} ${svgNum(pad.top + plotH)} Z` : ""
 				};
 			});
-			const gradientDefs = seriesGeometry.map(({ definition, gradientId }) => `<linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${definition.color}" stop-opacity=".22"></stop><stop offset="1" stop-color="${definition.color}" stop-opacity="0"></stop></linearGradient>`).join("");
+			const gradientDefs = seriesGeometry.map(({ definition, gradientId }) => `<linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${definition.color}" stop-opacity=".14"></stop><stop offset="1" stop-color="${definition.color}" stop-opacity="0"></stop></linearGradient>`).join("");
 			const seriesAreas = seriesGeometry.map(({ area, gradientId }) => area ? `<path class="usage-statistics-area" d="${area}" fill="url(#${gradientId})"></path>` : "").join("");
-			const seriesLines = seriesGeometry.map(({ definition, linePoints, path }) => `<path class="usage-statistics-line" d="${path}" style="--series-color:${definition.color}"></path>${points.length <= 48 ? linePoints.map((point, index) => definition.values[index] > 0 ? `<circle class="usage-statistics-dot" cx="${svgNum(point.x)}" cy="${svgNum(point.y)}" r="2.8" style="--series-color:${definition.color}"></circle>` : "").join("") : ""}`).join("");
+			const seriesLines = seriesGeometry.map(({ definition, path }) => `<path class="usage-statistics-line" d="${path}" style="--series-color:${definition.color}"></path>`).join("");
 			const grid = [
 				0,
 				.25,
@@ -19212,28 +19239,64 @@
 				const y = pad.top + plotH - ratio * plotH;
 				return `<line x1="${pad.left}" y1="${svgNum(y)}" x2="${width - pad.right}" y2="${svgNum(y)}"></line><text x="${pad.left - 12}" y="${svgNum(y + 3)}" text-anchor="end">${escapeHtml(formatUsageStatisticsMetric(metric, maxValue * ratio))}</text>`;
 			}).join("");
-			const xLabels = Array.from(new Set([
+			const rawLabelCandidates = Array.from(new Set([
 				0,
 				...Array.from({ length: 5 }, (_, index) => Math.round((index + 1) / 6 * (points.length - 1))),
 				points.length - 1
-			])).filter((index) => index >= 0 && index < points.length).map((index) => `<text x="${svgNum(xFor(index))}" y="${height - 15}" text-anchor="middle">${escapeHtml(usageStatisticsAxisDate(points[index].start, payload.resolution))}</text>`).join("");
+			])).filter((index) => index >= 0 && index < points.length);
+			const labelIndexes = [];
+			const minLabelGapPx = 92;
+			rawLabelCandidates.forEach((idx, pos) => {
+				const x = xFor(idx);
+				if (!labelIndexes.length) {
+					labelIndexes.push(idx);
+					return;
+				}
+				const prevX = xFor(labelIndexes[labelIndexes.length - 1]);
+				const isLast = pos === rawLabelCandidates.length - 1;
+				if (x - prevX >= minLabelGapPx) labelIndexes.push(idx);
+				else if (isLast && labelIndexes.length > 1) labelIndexes[labelIndexes.length - 1] = idx;
+			});
+			const xLabels = labelIndexes.map((index) => `<text x="${svgNum(xFor(index))}" y="${height - 12}" text-anchor="middle">${escapeHtml(usageStatisticsAxisDate(points[index].start, payload.resolution))}</text>`).join("");
 			const slot = Math.max(3, plotW / Math.max(1, points.length));
 			const inspection = points.map((point, index) => {
 				const details = series.map((definition) => `${definition.label}: ${formatUsageStatisticsMetric(metric, definition.values[index])}`).join(" · ");
 				const label = `${fmtDate(point.start)} · ${details}`;
 				return `<rect class="usage-statistics-inspection" x="${svgNum(xFor(index) - slot / 2)}" y="${pad.top}" width="${svgNum(slot)}" height="${plotH}" tabindex="0" role="img" aria-label="${escapeHtml(label)}" data-tip="${escapeHtml(label)}"></rect>`;
 			}).join("");
+			const bucketTotals = points.map((_, index) => metric === "latency" ? Math.max(...series.map((d) => d.values[index] || 0)) : series.reduce((acc, d) => acc + (d.values[index] || 0), 0));
+			const activeBuckets = bucketTotals.filter((v) => v > 0);
+			const avgBucket = activeBuckets.length ? activeBuckets.reduce((a, b) => a + b, 0) / activeBuckets.length : 0;
+			let peakIndex = 0;
+			let peakSeriesVal = 0;
+			for (let i = 0; i < bucketTotals.length; i += 1) if (bucketTotals[i] > bucketTotals[peakIndex]) peakIndex = i;
+			const peakSeriesYVal = Math.max(...series.map((d) => d.values[peakIndex] || 0));
+			peakSeriesVal = bucketTotals[peakIndex] || 0;
+			const peakCallout = peakSeriesVal > 0 && points[peakIndex] ? `<text class="usage-statistics-peak-label" x="${svgNum(Math.max(pad.left + 28, Math.min(width - pad.right - 28, xFor(peakIndex))))}" y="${svgNum(Math.max(14, yFor(peakSeriesYVal) - 8))}" text-anchor="middle">${escapeHtml(formatUsageStatisticsMetric(metric, peakSeriesVal))}</text>` : "";
+			const avgLineY = avgBucket > 0 && avgBucket <= maxValue ? yFor(avgBucket) : null;
+			const avgReferenceLine = avgLineY !== null ? `<line class="usage-statistics-avg-line" x1="${pad.left}" y1="${svgNum(avgLineY)}" x2="${width - pad.right}" y2="${svgNum(avgLineY)}"></line>` : "";
+			const isZh = getLang() === "zh";
+			const peakLabel = points[peakIndex] ? `${isZh ? "最忙" : "Peak"} ${usageStatisticsAxisDate(points[peakIndex].start, payload.resolution)} · ${formatUsageStatisticsMetric(metric, bucketTotals[peakIndex])}` : "";
+			const avgLabel = avgBucket > 0 ? `${isZh ? "均值" : "Avg"} ${formatUsageStatisticsMetric(metric, avgBucket)}` : "";
+			const activeCountLabel = isZh ? `${points.length} 个区间中有 ${activeBuckets.length} 个有数据` : `${activeBuckets.length} / ${points.length} active buckets`;
 			updateDOM(target, `
-          <div class="usage-statistics-legend">${series.map((definition) => `<span><i style="--series-color:${definition.color}"></i>${escapeHtml(definition.label)}</span>`).join("")}</div>
+          <div class="usage-statistics-legend">${series.map((definition) => `<span><i style="--series-color:${definition.color}"></i>${escapeHtml(definition.label)}</span>`).join("")}${avgBucket > 0 ? `<span class="usage-statistics-legend-avg"><i></i>${escapeHtml(isZh ? "均值" : "Average")}</span>` : ""}</div>
           <div class="usage-statistics-chart-canvas">
             <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(t("usage_stats.chart_aria", { metric }))}">
               <defs>${gradientDefs}</defs>
               <g class="usage-statistics-grid">${grid}</g>
               <g class="usage-statistics-x-axis">${xLabels}</g>
               <g>${seriesAreas}</g>
+              ${avgReferenceLine}
               <g>${seriesLines}</g>
+              ${peakCallout}
               <g>${inspection}</g>
             </svg>
+          </div>
+          <div class="usage-statistics-chart-footer">
+            ${peakLabel ? `<span><strong>${escapeHtml(peakLabel)}</strong></span>` : ""}
+            <span>${escapeHtml(activeCountLabel)}</span>
+            ${avgLabel ? `<span>${escapeHtml(avgLabel)}</span>` : ""}
           </div>
         `);
 		}
@@ -19271,6 +19334,14 @@
 				});
 			});
 		}
+		var KETTU_DONUT_PALETTE = [
+			"#3b82f6",
+			"#8b5cf6",
+			"#10b981",
+			"#f59e0b",
+			"#ec4899",
+			"#94a3b8"
+		];
 		function renderUsageStatisticsBreakdown() {
 			const payload = state.data.usageStatistics?.breakdown;
 			const target = el("usageStatisticsBreakdown");
@@ -19281,28 +19352,74 @@
 			}
 			const items = Array.isArray(payload.items) ? payload.items : [];
 			const group = payload.group_by || state.usageStatisticsBreakdown || "model";
-			const maxValue = Math.max(1, ...items.map(usageStatisticsBreakdownMetric));
+			Math.max(1, ...items.map(usageStatisticsBreakdownMetric));
 			const subtitle = el("usageStatisticsBreakdownSubtitle");
 			if (subtitle) subtitle.textContent = group === "provider" ? t("usage_stats.provider_semantics") : t("usage_stats.model_semantics");
 			if (!items.length) {
 				updateDOM(target, `<div class="usage-statistics-empty-state">${iconSvg(group === "provider" ? "server" : "boxes")}<span><strong>${escapeHtml(t("usage_stats.no_breakdown_title"))}</strong><small>${escapeHtml(t("usage_stats.no_breakdown_hint"))}</small></span></div>`);
 				return;
 			}
+			const summaryData = state.data.usageStatistics?.summary?.summary || {};
+			const sort = state.usageStatisticsBreakdownSort || "tokens";
+			const visibleSum = items.reduce((acc, item) => acc + Math.max(0, usageStatisticsBreakdownMetric(item)), 0);
+			const grandTotal = sort === "cost" ? Math.max(visibleSum, Number(summaryData.cost?.known_usd || 0)) : sort === "requests" ? Math.max(visibleSum, Number(summaryData.requests || 0)) : sort === "latency" ? visibleSum : Math.max(visibleSum, Number(summaryData.usage?.total_tokens || 0));
+			const donutDenom = Math.max(1e-9, grandTotal || visibleSum || 1);
+			const r = 38;
+			const circumference = 2 * Math.PI * r;
+			let offsetAcc = 0;
+			const donutSegments = items.map((item, idx) => {
+				const val = Math.max(0, usageStatisticsBreakdownMetric(item));
+				const dash = Math.max(0, Math.min(1, val / donutDenom)) * circumference;
+				const seg = `<circle class="kettu-donut-seg" cx="56" cy="56" r="${r}" stroke="${KETTU_DONUT_PALETTE[idx % KETTU_DONUT_PALETTE.length]}" stroke-dasharray="${svgNum(Math.max(0, dash - 1.2))} ${svgNum(circumference)}" stroke-dashoffset="${svgNum(-offsetAcc)}"></circle>`;
+				offsetAcc += dash;
+				return seg;
+			});
+			const remainderFrac = Math.max(0, 1 - offsetAcc / circumference);
+			if (remainderFrac > .01) donutSegments.push(`<circle class="kettu-donut-seg is-rest" cx="56" cy="56" r="${r}" stroke="#d4d4d8" stroke-dasharray="${svgNum(Math.max(0, remainderFrac * circumference - 1.2))} ${svgNum(circumference)}" stroke-dashoffset="${svgNum(-offsetAcc)}"></circle>`);
+			const totalCount = Math.max(items.length, Number(payload.total || items.length));
+			const isZh = getLang() === "zh";
+			const totalHeadline = formatUsageStatisticsMetric(sort === "requests" ? "requests" : sort, grandTotal);
+			const totalSub = group === "provider" ? isZh ? `${fmtInt(totalCount)} 个供应商` : `${fmtInt(totalCount)} providers` : isZh ? `${fmtInt(totalCount)} 个模型` : `${fmtInt(totalCount)} models`;
+			const totalCostNote = Number(summaryData.cost?.known_usd || 0) > 0 ? `${isZh ? "估算费用" : "Est. cost"} ${fmtCost3(summaryData.cost.known_usd)}` : "";
+			const colName = group === "provider" ? isZh ? "供应商" : "Provider" : isZh ? "模型" : "Model";
+			const colMetric = sort === "cost" ? isZh ? "费用" : "Cost" : sort === "requests" ? isZh ? "请求数" : "Requests" : sort === "latency" ? isZh ? "耗时" : "Latency" : "Token";
+			const colCost = isZh ? "费用" : "Cost";
+			const colShare = isZh ? "占比" : "Share";
 			updateDOM(target, `
+      <div class="kettu-breakdown-donut-head">
+        <svg class="kettu-donut-svg" viewBox="0 0 112 112" role="img" aria-label="${escapeHtml(`${totalHeadline} · ${totalSub}`)}">
+          <circle class="kettu-donut-track" cx="56" cy="56" r="${r}"></circle>
+          ${donutSegments.join("")}
+        </svg>
+        <div class="kettu-breakdown-donut-meta">
+          <strong>${escapeHtml(totalHeadline)}</strong>
+          <span>${escapeHtml(totalSub)}</span>
+          ${totalCostNote ? `<small>${escapeHtml(totalCostNote)}</small>` : ""}
+        </div>
+      </div>
+      <div class="kettu-breakdown-col-head" aria-hidden="true">
+        <span></span>
+        <span>${escapeHtml(colName)}</span>
+        <span class="is-num">${escapeHtml(colMetric)}</span>
+        <span class="is-num">${escapeHtml(colCost)}</span>
+        <span class="is-num">${escapeHtml(colShare)}</span>
+      </div>
       <div class="usage-statistics-breakdown-list">
         ${items.map((item, index) => {
 				const dimension = item.dimension || "-";
 				const metricValue = usageStatisticsBreakdownMetric(item);
+				const sharePct = grandTotal > 0 ? Math.round(metricValue / grandTotal * 100) : 0;
+				const dotColor = KETTU_DONUT_PALETTE[index % KETTU_DONUT_PALETTE.length];
 				const brand = group === "provider" ? providerBrandIconMarkup(dimension, iconSvg("server")) : modelBrandIconMarkup(dimension, iconSvg("boxes"));
-				return `<article class="usage-statistics-breakdown-row">
-            <span class="usage-statistics-rank mono">${escapeHtml(String(Number(payload.offset || 0) + index + 1).padStart(2, "0"))}</span>
-            <span class="usage-statistics-breakdown-identity">${brand}<span><strong data-tip="${escapeHtml(dimension)}">${escapeHtml(dimension)}</strong><small>${escapeHtml(group === "provider" ? t("usage_stats.upstream_provider") : t("usage_stats.client_model"))}</small></span></span>
-            <span class="usage-statistics-breakdown-bar"><i style="--breakdown-share:${svgNum(metricValue / maxValue * 100)}%"></i></span>
-            <span class="usage-statistics-breakdown-result"><strong>${escapeHtml(usageStatisticsBreakdownMetricText(item))}</strong><small>${escapeHtml(t("usage_stats.requests_and_success", {
+				return `<article class="usage-statistics-breakdown-row" data-tip="${escapeHtml(`${dimension} · ${t("usage_stats.requests_and_success", {
 					requests: fmtInt(item.requests || 0),
 					rate: fmtPct(item.success_rate || 0)
-				}))}</small></span>
-            <span class="usage-statistics-breakdown-cost"><strong>${escapeHtml(fmtCost3(item.cost?.known_usd || 0))}</strong><small>${escapeHtml(t("usage_stats.cost_short"))}</small></span>
+				})}`)}">
+            <span class="usage-statistics-rank"><i class="kettu-breakdown-swatch" style="background:${dotColor}"></i></span>
+            <span class="usage-statistics-breakdown-identity">${brand}<span><strong>${escapeHtml(dimension)}</strong></span></span>
+            <span class="usage-statistics-breakdown-result"><strong>${escapeHtml(usageStatisticsBreakdownMetricText(item))}</strong></span>
+            <span class="usage-statistics-breakdown-cost"><strong>${escapeHtml(fmtCost3(item.cost?.known_usd || 0))}</strong></span>
+            <span class="usage-statistics-breakdown-share">${escapeHtml(`${sharePct}%`)}</span>
           </article>`;
 			}).join("")}
       </div>
@@ -19310,12 +19427,239 @@
     `);
 			bindUsageStatisticsBreakdownPagination(target);
 		}
+		function renderUsageStatisticsActivity() {
+			const target = el("usageStatisticsActivityRow");
+			if (!target) return;
+			const tsPayload = state.data.usageStatistics?.timeseries;
+			const points = Array.isArray(tsPayload?.points) ? tsPayload.points : [];
+			const metric = tsPayload?.metric || state.usageStatisticsMetric || "tokens";
+			const isZh = getLang() === "zh";
+			if (!points.length) {
+				updateDOM(target, "");
+				return;
+			}
+			const pointMetricValue = (pt) => {
+				if (metric === "cost") return Number(pt.cost?.known_usd || 0);
+				if (metric === "requests") return Number(pt.requests || 0);
+				if (metric === "latency") return Number(pt.latency?.avg_first_event_ms || pt.latency?.avg_duration_ms || 0);
+				return Number(pt.usage?.total_tokens || 0);
+			};
+			const dayKeyOf = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+			const byDay = /* @__PURE__ */ new Map();
+			const weekdayTotals = [
+				0,
+				0,
+				0,
+				0,
+				0,
+				0,
+				0
+			];
+			const hourTotals = Array.from({ length: 24 }, () => 0);
+			points.forEach((pt) => {
+				const d = /* @__PURE__ */ new Date(Number(pt.start || 0) * 1e3);
+				if (!Number.isFinite(d.getTime())) return;
+				const val = Math.max(0, pointMetricValue(pt));
+				const dk = dayKeyOf(d);
+				const prev = byDay.get(dk) || {
+					value: 0,
+					tokens: 0,
+					requests: 0,
+					cost: 0,
+					date: d
+				};
+				prev.value += val;
+				prev.tokens += Number(pt.usage?.total_tokens || 0);
+				prev.requests += Number(pt.requests || 0);
+				prev.cost += Number(pt.cost?.known_usd || 0);
+				byDay.set(dk, prev);
+				const monIdx = (d.getDay() + 6) % 7;
+				weekdayTotals[monIdx] += val;
+				hourTotals[d.getHours()] += val;
+			});
+			const today = /* @__PURE__ */ new Date();
+			today.setHours(0, 0, 0, 0);
+			const todayKey = dayKeyOf(today);
+			const todayMonIdx = (today.getDay() + 6) % 7;
+			const totalWeeks = 36;
+			const gridEnd = new Date(today);
+			gridEnd.setDate(today.getDate() + (6 - todayMonIdx));
+			const gridStart = new Date(gridEnd);
+			gridStart.setDate(gridEnd.getDate() - (totalWeeks * 7 - 1));
+			const activeDayVals = Array.from(byDay.values()).map((x) => x.value).filter((v) => v > 0);
+			const maxDayVal = Math.max(1e-9, ...activeDayVals);
+			const levelFor = (v) => {
+				if (v <= 0) return 0;
+				const ratio = v / maxDayVal;
+				if (ratio >= .72) return 4;
+				if (ratio >= .42) return 3;
+				if (ratio >= .16) return 2;
+				return 1;
+			};
+			const monthLabels = [];
+			let lastMonth = -1;
+			let lastMonthWeek = -99;
+			const weekCols = [];
+			let activeDaysCount = 0;
+			let activeTotalSum = 0;
+			let longestStreak = 0;
+			let currentStreak = 0;
+			let runningStreak = 0;
+			for (let w = 0; w < totalWeeks; w += 1) {
+				const cells = [];
+				for (let dow = 0; dow < 7; dow += 1) {
+					const cellDate = new Date(gridStart);
+					cellDate.setDate(gridStart.getDate() + w * 7 + dow);
+					const key = dayKeyOf(cellDate);
+					if (dow === 0 && cellDate.getMonth() !== lastMonth) {
+						lastMonth = cellDate.getMonth();
+						if (w - lastMonthWeek >= 3) {
+							lastMonthWeek = w;
+							monthLabels.push({
+								week: w,
+								label: isZh ? `${lastMonth + 1}月` : cellDate.toLocaleString("en-US", { month: "short" })
+							});
+						}
+					}
+					const isFuture = cellDate > today;
+					const rec = byDay.get(key);
+					const val = !isFuture && rec ? rec.value : 0;
+					const lvl = isFuture ? -1 : levelFor(val);
+					if (!isFuture) {
+						if (val > 0) {
+							activeDaysCount += 1;
+							activeTotalSum += val;
+							runningStreak += 1;
+							if (runningStreak > longestStreak) longestStreak = runningStreak;
+						} else runningStreak = 0;
+						if (key === todayKey) currentStreak = runningStreak;
+					}
+					const tip = isFuture ? "" : val > 0 ? `${key} · ${fmtTokenCount(rec.tokens)} tokens · ${fmtInt(rec.requests)} ${isZh ? "次请求" : "reqs"}${rec.cost > 0 ? ` · ${fmtCost3(rec.cost)}` : ""}` : `${key} · ${isZh ? "无用量" : "No activity"}`;
+					cells.push(`<span class="kettu-hm-cell lvl-${lvl < 0 ? "future" : lvl}${key === todayKey ? " is-today" : ""}"${tip ? ` data-tip="${escapeHtml(tip)}"` : ""}></span>`);
+				}
+				weekCols.push(`<div class="kettu-hm-col">${cells.join("")}</div>`);
+			}
+			const totalDaysWindow = totalWeeks * 7 - (6 - todayMonIdx);
+			const avgPerActiveDay = activeDaysCount > 0 ? activeTotalSum / activeDaysCount : 0;
+			const wdNames = isZh ? [
+				"周一",
+				"周二",
+				"周三",
+				"周四",
+				"周五",
+				"周六",
+				"周日"
+			] : [
+				"Mon",
+				"Tue",
+				"Wed",
+				"Thu",
+				"Fri",
+				"Sat",
+				"Sun"
+			];
+			const wdSum = weekdayTotals.reduce((a, b) => a + b, 0);
+			let bestWd = 0;
+			let quietWd = 0;
+			for (let i = 1; i < 7; i += 1) {
+				if (weekdayTotals[i] > weekdayTotals[bestWd]) bestWd = i;
+				if (weekdayTotals[i] < weekdayTotals[quietWd]) quietWd = i;
+			}
+			const bestWdPct = wdSum > 0 ? Math.round(weekdayTotals[bestWd] / wdSum * 100) : 0;
+			const isHourly = tsPayload?.resolution === "hour";
+			const distBins = isHourly ? hourTotals.map((v, h) => ({
+				label: h % 6 === 0 ? isZh ? `${h}时` : `${h}h` : "",
+				fullLabel: isZh ? `${h}:00–${h}:59` : `${String(h).padStart(2, "0")}:00`,
+				value: v
+			})) : weekdayTotals.map((v, idx) => ({
+				label: wdNames[idx],
+				fullLabel: wdNames[idx],
+				value: v
+			}));
+			const distMax = Math.max(1e-9, ...distBins.map((b) => b.value));
+			const distSum = distBins.reduce((a, b) => a + b.value, 0);
+			let peakBinIdx = 0;
+			let minBinIdx = 0;
+			for (let i = 1; i < distBins.length; i += 1) {
+				if (distBins[i].value > distBins[peakBinIdx].value) peakBinIdx = i;
+				if (distBins[i].value < distBins[minBinIdx].value) minBinIdx = i;
+			}
+			const peakBinPct = distSum > 0 ? Math.round(distBins[peakBinIdx].value / distSum * 100) : 0;
+			const monthHeaderHtml = monthLabels.map((m) => `<span style="grid-column:${m.week + 1} / span 3;grid-row:1">${escapeHtml(m.label)}</span>`).join("");
+			const distBarsHtml = distBins.map((bin, idx) => {
+				const hPct = bin.value > 0 ? Math.max(6, Math.round(bin.value / distMax * 100)) : 3;
+				const isPeak = idx === peakBinIdx && bin.value > 0;
+				const tip = `${bin.fullLabel} · ${formatUsageStatisticsMetric(metric, bin.value)}${distSum > 0 ? ` (${Math.round(bin.value / distSum * 100)}%)` : ""}`;
+				return `<div class="kettu-dist-col${isPeak ? " is-peak" : ""}" data-tip="${escapeHtml(tip)}">
+        <div class="kettu-dist-bar-wrap"><span class="kettu-dist-bar" style="height:${hPct}%"></span></div>
+        <span class="kettu-dist-label">${escapeHtml(bin.label)}</span>
+      </div>`;
+			}).join("");
+			updateDOM(target, `
+      <section class="kettu-activity-card">
+        <div class="kettu-activity-head">
+          <div class="kettu-activity-title">
+            <h3>${escapeHtml(isZh ? "活动" : "Activity")}</h3>
+            <span>${escapeHtml(isZh ? `近 ${totalWeeks} 周` : `Last ${totalWeeks} weeks`)}</span>
+          </div>
+          <div class="kettu-hm-legend" aria-hidden="true">
+            <span>${escapeHtml(isZh ? "少" : "Less")}</span>
+            <i class="lvl-0"></i><i class="lvl-1"></i><i class="lvl-2"></i><i class="lvl-3"></i><i class="lvl-4"></i>
+            <span>${escapeHtml(isZh ? "多" : "More")}</span>
+          </div>
+        </div>
+        <div class="kettu-hm-body">
+          <div class="kettu-hm-months" style="--hm-weeks:${totalWeeks}">${monthHeaderHtml}</div>
+          <div class="kettu-hm-matrix">
+            <div class="kettu-hm-days" aria-hidden="true">
+              <span>${escapeHtml(isZh ? "周一" : "Mon")}</span>
+              <span></span>
+              <span>${escapeHtml(isZh ? "周三" : "Wed")}</span>
+              <span></span>
+              <span>${escapeHtml(isZh ? "周五" : "Fri")}</span>
+              <span></span>
+              <span></span>
+            </div>
+            <div class="kettu-hm-grid" style="--hm-weeks:${totalWeeks}">${weekCols.join("")}</div>
+          </div>
+        </div>
+        <div class="kettu-activity-stats">
+          <div><span>${escapeHtml(isZh ? "活跃天数" : "Active days")}</span><strong>${escapeHtml(fmtInt(activeDaysCount))}<em> / ${escapeHtml(fmtInt(totalDaysWindow))}${isZh ? " 天" : "d"}</em></strong></div>
+          <div><span>${escapeHtml(isZh ? "日均" : "Daily avg")}</span><strong>${escapeHtml(avgPerActiveDay > 0 ? formatUsageStatisticsMetric(metric, avgPerActiveDay) : "—")}<em>${escapeHtml(isZh ? " 按活跃天" : " active")}</em></strong></div>
+          <div><span>${escapeHtml(isZh ? "当前连续" : "Current streak")}</span><strong>${escapeHtml(fmtInt(currentStreak))}${escapeHtml(isZh ? " 天" : "d")}</strong></div>
+          <div><span>${escapeHtml(isZh ? "最长连续" : "Longest streak")}</span><strong>${escapeHtml(fmtInt(longestStreak))}${escapeHtml(isZh ? " 天" : "d")}</strong></div>
+          <div><span>${escapeHtml(isZh ? "最活跃星期几" : "Most active day")}</span><strong>${escapeHtml(wdSum > 0 ? `${wdNames[bestWd]} ${bestWdPct}%` : "—")}</strong></div>
+        </div>
+      </section>
+      <section class="kettu-dist-card">
+        <div class="kettu-activity-head">
+          <div class="kettu-activity-title">
+            <h3>${escapeHtml(isHourly ? isZh ? "按小时分布" : "Hourly distribution" : isZh ? "按星期分布" : "Weekday distribution")}</h3>
+            <span>${escapeHtml(usageStatisticsRangeLabel(tsPayload?.range?.name || state.usageStatisticsRange))}</span>
+          </div>
+        </div>
+        <div class="kettu-dist-chart${isHourly ? " is-hourly" : ""}">${distBarsHtml}</div>
+        <div class="kettu-dist-footer">
+          <span>${escapeHtml(isZh ? "最忙" : "Peak")} <strong>${escapeHtml(distBins[peakBinIdx]?.fullLabel || "-")}</strong>${peakBinPct > 0 ? ` · ${peakBinPct}%` : ""}</span>
+          <span>${escapeHtml(isZh ? "最闲" : "Quiet")} <strong>${escapeHtml(distBins[minBinIdx]?.fullLabel || "-")}</strong></span>
+        </div>
+      </section>
+    `);
+			const hmBody = target.querySelector(".kettu-hm-body");
+			if (hmBody && hmBody.dataset.hmInit !== "1") {
+				hmBody.dataset.hmInit = "1";
+				requestAnimationFrame(() => {
+					if (hmBody.scrollWidth > hmBody.clientWidth) hmBody.scrollLeft = hmBody.scrollWidth;
+				});
+			}
+		}
 		function renderUsageStatistics() {
 			populateUsageStatisticsDimensions();
 			renderUsageStatisticsMeta();
 			renderUsageStatisticsSummary();
 			renderUsageStatisticsChart();
 			renderUsageStatisticsBreakdown();
+			renderUsageStatisticsActivity();
 			const payload = usageStatisticsMetaPayload();
 			const notice = el("usageStatisticsNotice");
 			if (notice && payload.partial && !notice.textContent.trim()) {
@@ -21525,11 +21869,6 @@
 				next: node.nextSibling
 			};
 		}
-		function moveNodeTo(id, targetId) {
-			const node = el(id);
-			const target = el(targetId);
-			if (node && target && node.parentNode !== target) target.appendChild(node);
-		}
 		function restoreNode(id) {
 			const node = el(id);
 			const anchor = mobileSettings.anchors[id];
@@ -21537,17 +21876,41 @@
 			if (anchor.next && anchor.next.parentNode === anchor.parent) anchor.parent.insertBefore(node, anchor.next);
 			else anchor.parent.appendChild(node);
 		}
+		function syncNavItemTitles() {
+			qsa("#sectionNav .nav-item").forEach((button) => {
+				const label = (button.textContent || "").trim();
+				if (label) {
+					button.setAttribute("title", label);
+					button.setAttribute("aria-label", label);
+				}
+			});
+		}
+		function setSidebarRailExpanded(expanded) {
+			const isCompactViewport = window.matchMedia("(max-width: 1080px)").matches;
+			const next = Boolean(expanded) && isCompactViewport;
+			document.body.classList.toggle("is-rail-expanded", next);
+			const toggle = el("sidebarRailToggle");
+			if (toggle) {
+				toggle.setAttribute("aria-expanded", next ? "true" : "false");
+				const isZh = getLang() === "zh";
+				const label = next ? isZh ? "收起侧栏" : "Collapse sidebar" : isZh ? "展开侧栏" : "Expand sidebar";
+				toggle.setAttribute("aria-label", label);
+				toggle.setAttribute("title", label);
+			}
+			const backdrop = el("sidebarRailBackdrop");
+			if (backdrop) {
+				backdrop.hidden = !next;
+				backdrop.classList.toggle("is-open", next);
+			}
+		}
 		function applyMobileSettingsMode() {
 			const isMobile = Boolean(mobileSettings.media?.matches);
 			document.body.classList.toggle("has-mobile-settings", isMobile);
-			if (isMobile) {
-				moveNodeTo("sectionNav", "mobileNavActions");
-				moveNodeTo("sidebarActions", "mobileGlobalActions");
-			} else {
-				closeMobileSettings();
-				restoreNode("sectionNav");
-				restoreNode("sidebarActions");
-			}
+			closeMobileSettings();
+			restoreNode("sectionNav");
+			restoreNode("sidebarActions");
+			if (!window.matchMedia("(max-width: 1080px)").matches) setSidebarRailExpanded(false);
+			syncNavItemTitles();
 		}
 		function openMobileSettings() {
 			if (!mobileSettings.media?.matches) return;
@@ -21571,6 +21934,7 @@
 				backdrop.hidden = true;
 			}
 			document.body.classList.remove("is-mobile-settings-open");
+			setSidebarRailExpanded(false);
 		}
 		function toggleMobileSettings() {
 			if (el("mobileSettingsDrawer")?.classList.contains("is-open")) closeMobileSettings();
@@ -22344,12 +22708,26 @@
 			el("mobileSettingsButton").addEventListener("click", toggleMobileSettings);
 			el("closeMobileSettingsButton").addEventListener("click", closeMobileSettings);
 			el("mobileSettingsBackdrop").addEventListener("click", closeMobileSettings);
+			el("sidebarRailToggle")?.addEventListener("click", (event) => {
+				event.stopPropagation();
+				setSidebarRailExpanded(!document.body.classList.contains("is-rail-expanded"));
+			});
+			document.querySelector(".sidebar .brand")?.addEventListener("click", (event) => {
+				if (!window.matchMedia("(max-width: 1080px)").matches) return;
+				if (event.target.closest("#sidebarRailToggle")) return;
+				setSidebarRailExpanded(!document.body.classList.contains("is-rail-expanded"));
+			});
+			el("sidebarRailBackdrop")?.addEventListener("click", () => setSidebarRailExpanded(false));
+			window.matchMedia("(max-width: 1080px)").addEventListener?.("change", (ev) => {
+				if (!ev.matches) setSidebarRailExpanded(false);
+			});
 			document.addEventListener("keydown", (event) => {
 				if (event.key === "Escape") {
 					closeDrawer(false);
 					closeProviderDrawer();
 					closeModelDrawer();
 					closeMobileSettings();
+					setSidebarRailExpanded(false);
 				}
 			});
 			document.addEventListener("pointerdown", (event) => {

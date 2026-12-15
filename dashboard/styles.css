@@ -32605,3 +32605,1894 @@ button.key-card-group:focus-visible { outline: 2px solid var(--accent); outline-
 .provider-probe-model-icon { color: #63718a; }
 .provider-activity-model-icon .model-brand-mark,
 .provider-probe-model-icon .model-brand-mark { border-color: #e3e9f1; background: #f8fafc; }
+
+/* =====================================================================
+   SELECTIVE ENHANCEMENTS ON ORIGINAL BASELINE (2c39d83)
+   1. Overview KPI mini-sparklines & key bar + model brand icon in rank tile
+   2. Refactored Usage Statistics cards (4 KPI + 62/38 Trend & Donut +
+      62/38 Activity Heatmap & Distribution) styled on ORIGINAL card/page bg
+   3. Tablet & Mobile (<= 1080px) Left-Right collapsible sidebar rail
+   ===================================================================== */
+
+/* ---- 0. Unified Page Headers Across All 7 Views + Hide Sidebar Auto-Refresh ---- */
+body #app.shell > .sidebar .sidebar-actions {
+  display: none;
+}
+
+body #app.shell > .sidebar .sidebar-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid #f0f1f4;
+}
+
+body #overviewView .overview-page-head h1,
+body #requestsView .requests-page-head h1,
+body #providersView .providers-page-head h1,
+body #policyView .policy-page-head h1,
+body #configView .config-page-head h1,
+body #playgroundView .playground-page-head h1,
+body #settingsView .settings-page-head h1 {
+  margin: 0;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 32px;
+  letter-spacing: -0.02em;
+  color: #18181b;
+}
+
+body #app #overviewView .overview-page-head p,
+body #app #requestsView .requests-page-head p,
+body #app #providersView .providers-page-head p,
+body #app #policyView .policy-page-head p,
+body #app #configView .config-page-head p,
+body #app #playgroundView .playground-page-head p,
+body #app #settingsView .settings-page-head p {
+  margin: 4px 0 0;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: #71717a;
+}
+
+/* Unified Policy cards across all viewports (match 路由控制 clean surface & width) */
+body #app #policyView #policyControls {
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+body #app #policyView .policy-control-card,
+body #app #policyView .policy-rules-panel,
+body #app #policyView .policy-failures-panel {
+  background: #ffffff;
+  border: 1px solid #e3e8ef;
+  border-radius: 16px;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+body #app #policyView .policy-control-card h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: #18181b;
+}
+
+body #app #policyView .policy-control-card h3 .icon-svg {
+  flex: none;
+  display: block;
+}
+
+body #app #policyView .policy-rules-panel .panel-head,
+body #app #policyView .policy-failures-panel .panel-head {
+  background: #ffffff;
+  border-bottom: 1px solid #f0f1f4;
+  padding: 18px 22px 14px;
+}
+
+body #app #policyView .policy-rules-panel .panel-head h2,
+body #app #policyView .policy-failures-panel .panel-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  color: #18181b;
+}
+
+body #app #policyView .policy-rules-panel .table-wrap,
+body #app #policyView .policy-failures-panel .table-wrap {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+/* ---- 1. Overview KPI Sparklines, Key Bar & Model Rank Brand Icon ---- */
+#overviewView #overviewVisuals .visual-card .metric-val-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-kpi-spark {
+  width: 72px;
+  height: 26px;
+  flex: none;
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-spark-bar {
+  fill: rgba(15, 23, 42, 0.09);
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), fill 160ms ease;
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-spark-bar.is-last {
+  fill: #3b82f6;
+}
+
+#overviewView #overviewVisuals .visual-card:hover .kettu-spark-bar {
+  fill: rgba(15, 23, 42, 0.14);
+}
+
+#overviewView #overviewVisuals .visual-card:hover .kettu-spark-bar.is-last {
+  fill: #2563eb;
+  transform: scaleY(1.08);
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-kpi-bar {
+  flex: 0 1 82px;
+  height: 6px;
+  margin-bottom: 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+  display: flex;
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-kpi-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #10b981;
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#overviewView #overviewVisuals .visual-card .kettu-kpi-bar i.tone-warning { background: #f97316; }
+#overviewView #overviewVisuals .visual-card .kettu-kpi-bar i.tone-danger { background: #dc2626; }
+#overviewView #overviewVisuals .visual-card .kettu-kpi-bar i.tone-info { background: #3b82f6; }
+
+#overviewView .usage-model-row .usage-rank-tile.usage-rank-brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
+#overviewView .usage-model-row .usage-rank-tile.usage-rank-brand .model-brand-mark {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+#overviewView .usage-model-row .usage-rank-tile.usage-rank-brand .model-brand-icon,
+#overviewView .usage-model-row .usage-rank-tile.usage-rank-brand .icon-svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---- 2. Usage Statistics Refactored Cards on ORIGINAL White Surface ---- */
+#usageStatisticsView {
+  display: grid;
+  gap: 16px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-grid.is-kettu-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 118px;
+  padding: 16px 18px 14px;
+  border: 1px solid #e4e4e7;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.03);
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #71717a;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-head .icon-svg {
+  width: 14px;
+  height: 14px;
+  color: #71717a;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 10px 0 6px;
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value strong {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.028em;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value .kettu-kpi-spark {
+  width: 72px;
+  height: 28px;
+  flex: none;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value .kettu-spark-bar {
+  fill: rgba(15, 23, 42, 0.09);
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value .kettu-spark-bar.is-last {
+  fill: #3b82f6;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-value.is-cache-row {
+  align-items: center;
+  gap: 12px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-bar {
+  flex: 1 1 80px;
+  height: 6px;
+  margin: 0;
+  border-radius: 999px;
+  background: #f1f2f4;
+  overflow: hidden;
+  display: flex;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-foot span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-foot span:last-child {
+  flex: none;
+  overflow: visible;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-hero-foot .tone-success-text {
+  color: #059669;
+  font-weight: 600;
+}
+
+/* 62% Trend | 38% Donut Breakdown Split — Original White Cards */
+#configView.is-model-data #usageStatisticsView .usage-statistics-kettu-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.58fr) minmax(336px, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart-shell,
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-shell {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 18px 20px;
+  border: 1px solid #e4e4e7;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.03);
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart-canvas {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: stretch;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart-canvas svg {
+  width: 100%;
+  height: auto;
+  max-height: 292px;
+  align-self: center;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-peak-label {
+  fill: #18181b;
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-legend-avg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-legend-avg i {
+  width: 14px;
+  height: 0;
+  border-top: 1.5px dashed #9ca3af;
+  background: transparent;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-avg-line {
+  stroke: #a1a1aa;
+  stroke-width: 1.2;
+  stroke-dasharray: 4 4;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 11.5px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-chart-footer strong {
+  color: #18181b;
+  font-weight: 600;
+}
+
+/* Donut + 4-Column Breakdown Table */
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-donut-head {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 6px 2px 14px;
+  margin-bottom: 6px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-donut-svg {
+  width: 92px;
+  height: 92px;
+  flex: none;
+  transform: rotate(-90deg);
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-donut-track {
+  fill: none;
+  stroke: #eef0f3;
+  stroke-width: 13;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-donut-seg {
+  fill: none;
+  stroke-width: 13;
+  stroke-linecap: butt;
+  transition: stroke-dashoffset 220ms ease;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-donut-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-donut-meta strong {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.025em;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-donut-meta span {
+  font-size: 12px;
+  color: #71717a;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-donut-meta small {
+  font-size: 11.5px;
+  color: #18181b;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-col-head {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) 64px 66px 36px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 6px;
+  border-bottom: 1px solid #f0f1f4;
+  font-size: 11px;
+  font-weight: 500;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-col-head .is-num {
+  text-align: right;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-list {
+  display: grid;
+  gap: 1px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) 64px 66px 36px;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 6px;
+  border: 0;
+  border-bottom: 1px solid #f4f5f7;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  transition: background-color 120ms ease;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-row:last-child {
+  border-bottom: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-row:hover {
+  background: #f8f9fb;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-breakdown-swatch {
+  display: inline-block;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 2px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-identity {
+  min-width: 0;
+  gap: 7px;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-identity .model-brand-mark,
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-identity .provider-brand-mark {
+  width: 18px;
+  height: 18px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-identity strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #18181b;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-result,
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-cost,
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-share {
+  display: block;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-result strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-cost strong {
+  font-size: 12px;
+  font-weight: 480;
+  color: #71717a;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-share {
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-pagination {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid #f0f1f4;
+  background: transparent;
+}
+
+/* Bottom Row: Warm-Orange Activity Heatmap (62%) + Coral Distribution (38%) — Original White Cards */
+#configView.is-model-data #usageStatisticsView .usage-statistics-kettu-activity {
+  display: grid;
+  grid-template-columns: minmax(0, 1.58fr) minmax(336px, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+#configView.is-model-data #usageStatisticsView .usage-statistics-kettu-activity:empty {
+  display: none;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-card,
+#configView.is-model-data #usageStatisticsView .kettu-dist-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px;
+  border: 1px solid #e4e4e7;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.03);
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-title h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: #18181b;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-title span {
+  font-size: 11.5px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2.5px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-body {
+  display: grid;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-body::-webkit-scrollbar {
+  display: none;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-months {
+  display: grid;
+  grid-template-columns: repeat(var(--hm-weeks, 36), minmax(10px, 1fr));
+  gap: 3px;
+  padding-left: 34px;
+  min-width: 100%;
+  width: max-content;
+  font-size: 10.5px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-months span {
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-matrix {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 4px;
+  min-width: 100%;
+  width: max-content;
+  align-items: stretch;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-days {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: #ffffff;
+  padding-right: 4px;
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  gap: 3px;
+  font-size: 10px;
+  color: #9ca3af;
+  line-height: 1;
+  align-items: center;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-days span {
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--hm-weeks, 36), minmax(10px, 1fr));
+  gap: 3px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-col {
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  gap: 3px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-cell {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  min-height: 10px;
+  max-height: 14px;
+  border-radius: 3px;
+  transition: transform 110ms ease;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-cell:hover:not(.lvl-future) {
+  transform: scale(1.16);
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-cell.lvl-future {
+  background: transparent;
+}
+
+#configView.is-model-data #usageStatisticsView .lvl-0 { background: #eef0f3; }
+#configView.is-model-data #usageStatisticsView .lvl-1 { background: #fed7aa; }
+#configView.is-model-data #usageStatisticsView .lvl-2 { background: #fdba74; }
+#configView.is-model-data #usageStatisticsView .lvl-3 { background: #fb923c; }
+#configView.is-model-data #usageStatisticsView .lvl-4 { background: #ea580c; }
+
+#configView.is-model-data #usageStatisticsView .kettu-hm-cell.is-today {
+  box-shadow: inset 0 0 0 1.5px #ea580c;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f1f4;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-stats span {
+  font-size: 11px;
+  color: #9ca3af;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-stats strong {
+  font-size: 13px;
+  font-weight: 650;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-activity-stats em {
+  font-style: normal;
+  font-weight: 450;
+  font-size: 11.5px;
+  color: #71717a;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-chart {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  min-height: 124px;
+  padding-top: 6px;
+  align-items: end;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-chart.is-hourly {
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-bar-wrap {
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 92px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-bar {
+  display: block;
+  width: 100%;
+  max-width: 28px;
+  border-radius: 5px 5px 2px 2px;
+  background: #fda47e;
+  transition: background-color 140ms ease, height 220ms ease;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-chart.is-hourly .kettu-dist-bar {
+  max-width: 12px;
+  border-radius: 3px 3px 1px 1px;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-col:hover .kettu-dist-bar {
+  background: #f97316;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-col.is-peak .kettu-dist-bar {
+  background: #ea580c;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-label {
+  font-size: 11px;
+  color: #9ca3af;
+  line-height: 1;
+  min-height: 12px;
+  white-space: nowrap;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f0f1f4;
+  font-size: 11.5px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+
+#configView.is-model-data #usageStatisticsView .kettu-dist-footer strong {
+  color: #18181b;
+  font-weight: 600;
+}
+
+/* ---- 3. Tablet & Mobile (<= 1080px): Left-Right Rail on Original Palette ---- */
+.sidebar-rail-toggle,
+.sidebar-rail-backdrop {
+  display: none;
+}
+
+@media (max-width: 1240px) {
+  #configView.is-model-data #usageStatisticsView .usage-statistics-kettu-split,
+  #configView.is-model-data #usageStatisticsView .usage-statistics-kettu-activity {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #configView.is-model-data #usageStatisticsView .usage-hero-grid.is-kettu-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #configView.is-model-data #usageStatisticsView .kettu-activity-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1080px) {
+  :root {
+    --kettu-rail-w: 60px;
+  }
+
+  .sidebar #sectionNav .nav-item[data-view="overview"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='7' height='9' x='3' y='3' rx='1'/%3E%3Crect width='7' height='5' x='14' y='3' rx='1'/%3E%3Crect width='7' height='9' x='14' y='12' rx='1'/%3E%3Crect width='7' height='5' x='3' y='16' rx='1'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="requests"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 6h18'/%3E%3Cpath d='M7 12h10'/%3E%3Cpath d='M10 18h4'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="providers"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='20' height='8' x='2' y='2' rx='2' ry='2'/%3E%3Crect width='20' height='8' x='2' y='14' rx='2' ry='2'/%3E%3Cline x1='6' x2='6.01' y1='6' y2='6'/%3E%3Cline x1='6' x2='6.01' y1='18' y2='18'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="policy"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='18' r='3'/%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='18' cy='6' r='3'/%3E%3Cpath d='M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9'/%3E%3Cpath d='M12 12v3'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="config"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 21v-7'/%3E%3Cpath d='M4 10V3'/%3E%3Cpath d='M12 21v-9'/%3E%3Cpath d='M12 8V3'/%3E%3Cpath d='M20 21v-5'/%3E%3Cpath d='M20 12V3'/%3E%3Cpath d='M2 14h4'/%3E%3Cpath d='M10 8h4'/%3E%3Cpath d='M18 16h4'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="playground"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2'/%3E%3Cpath d='M6.453 15h11.094'/%3E%3Cpath d='M8.5 2h7'/%3E%3C/svg%3E");
+  }
+  .sidebar #sectionNav .nav-item[data-view="settings"] {
+    --nav-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+  }
+
+  body,
+  body #app.shell {
+    overflow-x: clip;
+  }
+
+  body #app.shell {
+    display: block;
+    min-height: 100dvh;
+    padding-left: var(--kettu-rail-w);
+  }
+
+  body #app.shell > .workspace > .topbar,
+  body.has-mobile-settings #app.shell > .workspace > .topbar {
+    display: none;
+  }
+
+  body #app.shell > .workspace {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 16px 18px 28px;
+    overflow-x: clip;
+  }
+
+  body #app.shell > .sidebar,
+  body.has-mobile-settings #app.shell > .sidebar,
+  body:has(#overviewView.is-active, #requestsView.is-active, #providersView.is-active, #policyView.is-active, #configView.is-active, #playgroundView.is-active, #settingsView.is-active) #app.shell > .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    grid-template-columns: none;
+    grid-template-areas: none;
+    width: var(--kettu-rail-w);
+    min-width: 0;
+    height: 100dvh;
+    padding: 12px 6px calc(12px + env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+    border-right: 1px solid #e4e4e7;
+    border-bottom: 0;
+    background: #ffffff;
+    box-shadow: none;
+    overflow-y: auto;
+    overflow-x: hidden;
+    transition: width 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease;
+  }
+
+  body #app.shell > .sidebar .brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    width: 100%;
+    margin: 0;
+    padding: 2px 0 10px;
+    border-bottom: 1px solid #f0f1f4;
+    cursor: pointer;
+  }
+
+  body #app.shell > .sidebar .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    font-size: 11px;
+    flex: none;
+  }
+
+  body #app.shell > .sidebar .brand-copy {
+    display: none;
+  }
+
+  body #app.shell > .sidebar .sidebar-rail-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: #f4f4f5;
+    color: #71717a;
+    cursor: pointer;
+    flex: none;
+  }
+
+  body #app.shell > .sidebar .sidebar-rail-toggle .icon-svg {
+    width: 14px;
+    height: 14px;
+    transition: transform 180ms ease;
+  }
+
+  body #app.shell > .sidebar #sectionNav.nav {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    grid-template-columns: none;
+    gap: 4px;
+    width: 100%;
+    margin: 0;
+    padding: 2px 0;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+    width: 42px;
+    min-width: 0;
+    height: 40px;
+    min-height: 40px;
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    box-shadow: none;
+    color: transparent;
+    font-size: 0;
+    line-height: 0;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item::after {
+    display: none;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item::before {
+    content: "";
+    display: block;
+    position: static;
+    width: 18px;
+    height: 18px;
+    flex: none;
+    background-color: #71717a;
+    mask-image: var(--nav-icon);
+    -webkit-mask-image: var(--nav-icon);
+    mask-repeat: no-repeat;
+    -webkit-mask-repeat: no-repeat;
+    mask-position: center;
+    -webkit-mask-position: center;
+    mask-size: 18px 18px;
+    -webkit-mask-size: 18px 18px;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item.is-active {
+    background: #f4f4f5;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item.is-active::before {
+    background-color: #18181b;
+  }
+
+  body #app.shell > .sidebar .sidebar-actions {
+    display: none;
+  }
+
+  body #app.shell > .sidebar .sidebar-footer {
+    margin-top: auto;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 0 0;
+    border-top: 1px solid #f0f1f4;
+  }
+
+  body #app.shell > .sidebar .sidebar-footer #connectionText {
+    display: none;
+  }
+
+  body #app.shell > .sidebar .sidebar-footer #langToggleButton {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid #e4e4e7;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #52525b;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar,
+  body.is-rail-expanded.has-mobile-settings #app.shell > .sidebar,
+  body.is-rail-expanded:has(#overviewView.is-active, #requestsView.is-active, #providersView.is-active, #policyView.is-active, #configView.is-active, #playgroundView.is-active, #settingsView.is-active) #app.shell > .sidebar {
+    width: 220px;
+    align-items: stretch;
+    padding: 14px 12px calc(14px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 12px 0 36px rgba(15, 23, 42, 0.14);
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar .brand {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    padding: 2px 4px 12px;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar .brand-copy {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar .sidebar-rail-toggle .icon-svg {
+    transform: rotate(180deg);
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar #sectionNav.nav {
+    align-items: stretch;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar #sectionNav .nav-item {
+    width: 100%;
+    height: auto;
+    min-height: 36px;
+    padding: 8px 10px;
+    justify-content: flex-start;
+    gap: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: #52525b;
+    text-align: left;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar #sectionNav .nav-item.is-active {
+    color: #18181b;
+    font-weight: 600;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar .sidebar-footer {
+    flex-direction: row;
+    justify-content: space-between;
+    padding: 10px 4px 0;
+  }
+
+  body.is-rail-expanded #app.shell > .sidebar .sidebar-footer #connectionText {
+    display: inline;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+  }
+
+  .sidebar-rail-backdrop.is-open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    background: rgba(15, 23, 42, 0.22);
+    backdrop-filter: blur(1px);
+  }
+
+  /* Unified clean view container padding (no double padding inside .workspace) */
+  body #app.shell > .workspace > .view.is-active {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  /* Show native page heads cleanly & uniformly across all 7 views on tablet/mobile */
+  body #overviewView .overview-page-head,
+  body #requestsView .requests-page-head,
+  body #providersView .providers-page-head,
+  body #policyView .policy-page-head,
+  body #configView .config-page-head,
+  body #playgroundView .playground-page-head,
+  body #settingsView .settings-page-head,
+  body.has-mobile-settings #policyView .policy-page-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px 14px;
+    width: 100%;
+    margin: 0 0 14px;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  #overviewView .overview-page-head > div:first-child,
+  #requestsView .requests-page-head > div:first-child,
+  #providersView .providers-page-head > div:first-child,
+  #policyView .policy-page-head > div:first-child,
+  #configView .config-page-head .config-page-head-main,
+  #playgroundView .playground-page-head > div:first-child,
+  #settingsView .settings-page-head > div:first-child {
+    display: block;
+    min-width: 0;
+    text-align: left;
+  }
+
+  body #overviewView .overview-page-head h1,
+  body #requestsView .requests-page-head h1,
+  body #providersView .providers-page-head h1,
+  body #policyView .policy-page-head h1,
+  body #configView .config-page-head h1,
+  body #playgroundView .playground-page-head h1,
+  body #settingsView .settings-page-head h1 {
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 28px;
+    letter-spacing: -0.02em;
+    color: #18181b;
+  }
+
+  body #overviewView .overview-page-head p,
+  body #requestsView .requests-page-head p,
+  body #providersView .providers-page-head p,
+  body #policyView .policy-page-head p,
+  body #configView .config-page-head p,
+  body #playgroundView .playground-page-head p,
+  body #settingsView .settings-page-head p {
+    font-size: 12px;
+    line-height: 17px;
+    margin-top: 3px;
+  }
+
+  /* ---- Tablet & Mobile Overview Fixes ---- */
+  #overviewView #overviewVisuals {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-val {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: baseline;
+    flex-wrap: nowrap;
+    gap: 3px;
+    white-space: nowrap;
+    font-size: 26px;
+    font-weight: 700;
+    line-height: 1.1;
+    color: #18181b;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-val-main {
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-val-unit,
+  #overviewView #overviewVisuals .visual-card .metric-val-secondary {
+    font-size: 14px;
+    font-weight: 500;
+    color: #71717a;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-sub {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-dot {
+    flex: none;
+  }
+
+  #overviewView #trafficChart .traffic-workspace-metrics,
+  #overviewView #trafficChart .traffic-chart-header {
+    display: none;
+  }
+
+  #overviewView #trafficChart .traffic-workspace-header {
+    padding: 16px 18px 8px;
+    gap: 10px 14px;
+  }
+
+  #overviewView #trafficChart .traffic-trend-legend {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  #overviewView #trafficChart .traffic-chart-shell > svg {
+    height: 224px;
+    margin-top: 6px;
+  }
+
+  #overviewView .overview-grid,
+  #overviewView .overview-secondary-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  #overviewView .health-provider-row {
+    display: grid;
+    grid-template-columns: minmax(76px, 0.95fr) minmax(0, 1.2fr) auto;
+    align-items: center;
+    gap: 10px;
+  }
+
+  #overviewView .health-provider-grade {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  /* ---- Tablet & Mobile Requests Fixes (ZERO overflow) ---- */
+  #requestsView .requests-panel {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  #requestsView #requestsTable.table-wrap,
+  #requestsView #requestsTable .request-table-scroll {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+  }
+
+  #requestsView #requestsTable .request-data-table {
+    min-width: 720px;
+    width: 100%;
+  }
+
+  /* ---- Tablet & Mobile Policy Fixes ---- */
+  body #app #policyView #policyControls {
+    padding: 0;
+    margin: 0;
+  }
+
+  body #app #policyView .policy-control-grid {
+    gap: 14px;
+  }
+
+  body #app #policyView .policy-control-card {
+    padding: 18px;
+    border-radius: 16px;
+  }
+
+  #policyView #routingControlForm .routing-mode-grid {
+    align-items: start;
+  }
+
+  #policyView #routingControlForm input[name="max_attempts"] {
+    height: 40px;
+    min-height: 40px;
+    max-height: 40px;
+  }
+
+  body #app #policyView .policy-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    margin: 14px 0 12px;
+  }
+
+  body #app #policyView .policy-grid > .panel {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    border-radius: 16px;
+  }
+
+  body #app #policyView .policy-rules-panel .panel-head,
+  body #app #policyView .policy-failures-panel .panel-head {
+    padding: 16px 18px 12px;
+  }
+
+  /* ---- Tablet & Mobile Config / Usage Statistics Fixes ---- */
+  #configView .config-page-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #configView .config-tab-nav {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+    align-self: flex-start;
+  }
+
+  #configView .config-tab-nav::-webkit-scrollbar { display: none; }
+  #configView .config-tab-nav button { flex: none; white-space: nowrap; }
+  #configView .statistics-toolbar-divider { display: none; }
+
+  #configView .config-panels,
+  #configView .statistics-panel,
+  #configView #usageStatisticsView,
+  #configView .statistics-toolbar {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-statistics-chart-shell,
+  #configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-shell,
+  #configView.is-model-data #usageStatisticsView .kettu-activity-card,
+  #configView.is-model-data #usageStatisticsView .kettu-dist-card,
+  #configView.is-model-data #usageStatisticsView .usage-statistics-chart-canvas {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-statistics-chart-canvas svg {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: auto;
+  }
+
+  #configView.is-model-data #usageStatisticsView #usageStatisticsMetric {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+  }
+
+  #configView.is-model-data #usageStatisticsView #usageStatisticsMetric::-webkit-scrollbar {
+    display: none;
+  }
+
+  #configView.is-model-data #usageStatisticsView #usageStatisticsMetric button {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .drawer.is-open {
+    width: min(640px, calc(100vw - var(--kettu-rail-w)));
+    max-width: calc(100vw - var(--kettu-rail-w));
+    z-index: 120;
+  }
+}
+
+@media (max-width: 760px) {
+  :root {
+    --kettu-rail-w: 52px;
+  }
+
+  body #app.shell > .workspace {
+    padding: 12px 12px 24px;
+  }
+
+  body #app.shell > .sidebar {
+    padding: 10px 4px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body #app.shell > .sidebar .brand-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    font-size: 10px;
+  }
+
+  body #app.shell > .sidebar #sectionNav .nav-item {
+    width: 38px;
+    height: 38px;
+    min-height: 38px;
+    border-radius: 9px;
+  }
+
+  /* Unified mobile header scale across all 7 pages */
+  body #overviewView .overview-page-head h1,
+  body #requestsView .requests-page-head h1,
+  body #providersView .providers-page-head h1,
+  body #policyView .policy-page-head h1,
+  body #configView .config-page-head h1,
+  body #playgroundView .playground-page-head h1,
+  body #settingsView .settings-page-head h1 {
+    font-size: 19px;
+    line-height: 25px;
+  }
+
+  body #overviewView .overview-page-head p,
+  body #requestsView .requests-page-head p,
+  body #providersView .providers-page-head p,
+  body #policyView .policy-page-head p,
+  body #configView .config-page-head p,
+  body #playgroundView .playground-page-head p,
+  body #settingsView .settings-page-head p {
+    font-size: 11.5px;
+    line-height: 16px;
+    margin-top: 2px;
+  }
+
+  /* Mobile Overview */
+  #overviewView .overview-page-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  #overviewView #timeRangeControl {
+    width: auto;
+    max-width: 100%;
+    padding: 0;
+  }
+
+  #overviewView #overviewVisuals .visual-card .kettu-kpi-spark {
+    display: none;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-val-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  #overviewView #overviewVisuals .visual-card .metric-val {
+    font-size: 21px;
+  }
+
+  #overviewView #overviewVisuals .visual-card .kettu-kpi-bar {
+    flex: none;
+    width: 100%;
+    margin: 0;
+  }
+
+  body #overviewView .overview-traffic-panel,
+  body #overviewView #trafficChart,
+  body #overviewView #trafficChart .traffic-chart-shell {
+    height: auto;
+    min-height: 0;
+  }
+
+  #overviewView #trafficChart .traffic-chart-shell > svg {
+    height: 184px;
+  }
+
+  /* Fix 1-letter crushed failure reason pill ("f..." / "r...") on mobile */
+  #overviewView #recentFailures .recent-failure-row {
+    grid-template-columns: 24px minmax(0, 1fr);
+    gap: 6px 8px;
+  }
+
+  #overviewView #recentFailures .recent-failure-metrics {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  #overviewView #recentFailures .recent-failure-reason {
+    grid-column: 1 / -1;
+    width: 100%;
+    max-width: 100%;
+    justify-self: stretch;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Mobile Requests */
+  #requestsView #requestsPageVitals.request-page-vitals {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  #requestsView #requestsPageVitals .request-vital {
+    grid-column: span 2;
+    min-height: 0;
+    min-width: 0;
+    padding: 8px 9px;
+  }
+
+  #requestsView #requestsPageVitals .request-vital:nth-child(4),
+  #requestsView #requestsPageVitals .request-vital:nth-child(5) {
+    grid-column: span 3;
+  }
+
+  #requestsView #requestsToolbar .request-search-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  #requestsView #requestsToolbar .request-search-icon {
+    display: none;
+  }
+
+  #requestsView #requestsToolbar .request-search-group .filter-search-field {
+    border: 1px solid #e4e4e7;
+    border-radius: 8px;
+    background: #ffffff;
+  }
+
+  #requestsView #requestsToolbar .request-search-group .request-client-ip-field {
+    grid-column: 1 / -1;
+  }
+
+  #requestsView #requestsToolbar .request-toolbar-pagination {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  #requestsView #requestsToolbar .request-toolbar-pagination span,
+  #requestsView #requestsToolbar .request-toolbar-pagination small {
+    white-space: nowrap;
+    font-size: 11px;
+  }
+
+  #requestsView #requestsTable .request-data-table {
+    min-width: 0;
+    width: 100%;
+  }
+
+  /* Mobile Providers */
+  #providersView .providers-page-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  #providersView .providers-head-actions {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  #providersView #providerToolbar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    padding: 10px;
+  }
+
+  #providersView #providerToolbar .providers-search-shell {
+    grid-column: 1 / -1;
+  }
+
+  #providersView #providerToolbar select.control {
+    min-width: 0;
+    padding: 0 18px 0 6px;
+    background-position: right 5px center;
+    font-size: 11px;
+    height: 34px;
+  }
+
+  /* Mobile Policy */
+  body #app #policyView .policy-control-card,
+  body #app #policyView .policy-grid > .panel {
+    border-radius: 14px;
+  }
+
+  body #app #policyView .policy-control-card {
+    padding: 14px;
+  }
+
+  body #app #policyView .policy-rules-panel .panel-head,
+  body #app #policyView .policy-failures-panel .panel-head {
+    padding: 14px 14px 10px;
+  }
+
+  body #app #policyView .policy-control-grid,
+  body #app #policyView .policy-grid {
+    gap: 12px;
+  }
+
+  body #app #policyView .policy-grid {
+    margin-top: 12px;
+  }
+
+  #policyView #routingControlForm #routeModeGroup {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  #policyView #routingControlForm #routeModeGroup button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 38px;
+  }
+
+  #policyView #routingControlForm #routeModeGroup button span {
+    display: inline;
+  }
+
+  #policyView #routingControlForm #routeModeGroup button:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  #policyView #routingControlForm .policy-routing-footer > .button,
+  #policyView #retryControlForm > .button {
+    width: 100%;
+    background: #18181b;
+    color: #ffffff;
+    border-color: #18181b;
+  }
+
+  /* Mobile Config / Usage Statistics (FIX right-edge clipping!) */
+  #configView .statistics-toolbar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+  }
+
+  #configView .statistics-toolbar > * {
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  #configView .statistics-toolbar .statistics-subnav {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #configView .statistics-toolbar .statistics-subnav button {
+    min-width: 0;
+    padding: 5px 6px;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-range {
+    width: 100%;
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-range::-webkit-scrollbar {
+    display: none;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-range .segmented-button {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-dimensions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-dimensions label {
+    min-width: 0;
+    width: 100%;
+  }
+
+  #configView .statistics-toolbar .usage-statistics-dimensions select.control {
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+    font-size: 11px;
+    padding: 0 18px 0 6px;
+    background-position: right 5px center;
+  }
+
+  #configView .statistics-toolbar .statistics-toolbar-right {
+    width: 100%;
+    padding-left: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-grid.is-kettu-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-card {
+    min-height: 92px;
+    padding: 12px 11px 11px;
+    min-width: 0;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-card .kettu-kpi-spark {
+    display: none;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-head > span:last-child:not(:first-child) {
+    display: none;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-value,
+  #configView.is-model-data #usageStatisticsView .usage-hero-value.is-cache-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 8px 0 6px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-value strong {
+    font-size: 20px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-foot {
+    font-size: 10.5px;
+    gap: 4px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-hero-bar {
+    width: 100%;
+    height: 6px;
+    min-height: 6px;
+    max-height: 6px;
+    flex: 0 0 6px;
+    margin: 0;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-statistics-chart-shell,
+  #configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-shell,
+  #configView.is-model-data #usageStatisticsView .kettu-activity-card,
+  #configView.is-model-data #usageStatisticsView .kettu-dist-card {
+    padding: 14px 12px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .usage-statistics-section-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  #configView.is-model-data #usageStatisticsView #usageStatisticsMetric button {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .kettu-activity-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #configView.is-model-data #usageStatisticsView .kettu-breakdown-col-head,
+  #configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-row {
+    grid-template-columns: 10px minmax(0, 1fr) 56px 36px;
+  }
+
+  #configView.is-model-data #usageStatisticsView .kettu-breakdown-col-head > span:nth-child(4),
+  #configView.is-model-data #usageStatisticsView .usage-statistics-breakdown-cost {
+    display: none;
+  }
+
+  /* Mobile Settings */
+  #settingsView .settings-keys-create {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .drawer.is-open {
+    width: 100vw;
+    max-width: 100vw;
+  }
+}
