@@ -230,6 +230,14 @@ class UpstreamRouter:
         # rebuilding the entire router.
         self._runtime_priorities: Dict[str, int] = {}
         self._runtime_weights: Dict[str, int] = {}
+        # Temporary runtime top-priority pins: provider -> monotonic pin sequence.
+        # Most recently pinned provider gets highest effective priority (rank #1),
+        # earlier pinned providers rank #2, #3, ... above all non-pinned providers.
+        # Purely in-memory (resets on process restart; preserved across hot reloads).
+        self._pinned_top_order: Dict[str, int] = {}
+        self._pinned_top_seq: int = 0
+        self._top_priority_cache_ver: int = -1
+        self._top_priority_cache: Tuple[Dict[str, int], Dict[str, int]] = ({}, {})
 
         self._init_states()
         self._snapshot_provider_metadata = self._build_snapshot_provider_metadata()
@@ -1009,6 +1017,7 @@ class UpstreamRouter:
                 provider_state_available = bool(ps is None or ps.available(now))
                 available_key_count = sum(1 for item in keys if item.get("available"))
                 provider_hard_failure = provider_hard_failure or any(item.get("disabled_remaining_s", 0) > 0 for item in keys)
+                top_prios, top_ranks = self._top_priority_maps()
                 providers[provider] = {
                     "enabled": config_enabled and runtime_enabled,
                     "config_enabled": config_enabled,
@@ -1022,7 +1031,9 @@ class UpstreamRouter:
                     "formats": metadata["formats"],
                     "priority": self._provider_priority(provider),
                     "configured_priority": int(metadata["configured_priority"]),
-                    "priority_override_active": provider in self._runtime_priorities,
+                    "priority_override_active": (provider in self._runtime_priorities) or (provider in top_prios),
+                    "top_priority_active": provider in top_prios,
+                    "top_priority_rank": top_ranks.get(provider),
                 }
             compatibility_entries = []
             compat_counts: Dict[str, int] = {}
@@ -1103,6 +1114,7 @@ class UpstreamRouter:
                     "available_key_count": available_keys,
                 }
 
+        top_prios, _top_ranks = self._top_priority_maps()
         entries: Dict[str, Dict[str, Any]] = {}
         for name in provider_names:
             name = str(name)
@@ -1111,7 +1123,10 @@ class UpstreamRouter:
             route_entry = route_providers.get(name)
             route_priority = route_entry.get("priority") if route_entry else None
             runtime_priority = self._runtime_priorities.get(name)
-            if route_priority is not None:
+            if name in top_prios:
+                base_priority = int(top_prios[name])
+                priority_source = "top_priority"
+            elif route_priority is not None:
                 base_priority = self._provider_priority(name, route_priority)
                 priority_source = "model_route"
             elif runtime_priority is not None:
@@ -1335,6 +1350,8 @@ class UpstreamRouter:
             old_providers_cfg = old_router.cfg.get("providers") or {}
             old_runtime_priorities = dict(old_router._runtime_priorities)
             old_runtime_weights = dict(old_router._runtime_weights)
+            old_pinned_top_order = dict(getattr(old_router, "_pinned_top_order", {}))
+            old_pinned_top_seq = int(getattr(old_router, "_pinned_top_seq", 0) or 0)
             old_health_scores = dict(old_router._health_scores)
             old_live_metrics = {
                 str(p): dict(m)
@@ -1385,6 +1402,10 @@ class UpstreamRouter:
             # Preserve runtime overrides and health scores across config reloads.
             self._runtime_priorities.update(old_runtime_priorities)
             self._runtime_weights.update(old_runtime_weights)
+            for p, seq in old_pinned_top_order.items():
+                if p in providers_cfg:
+                    self._pinned_top_order[p] = seq
+            self._pinned_top_seq = max(self._pinned_top_seq, old_pinned_top_seq)
             self._health_scores = old_health_scores
             for p, m in old_live_metrics.items():
                 if p in providers_cfg:
@@ -1557,12 +1578,48 @@ class UpstreamRouter:
         """Hot-update a single provider's priority without rebuilding Router.
         The override takes effect immediately for subsequent ``iter_attempts``
         calls and persists until cleared with ``clear_runtime_overrides`` or
-        a full ``_apply_runtime_config`` rebuild.
+        process restart. Manually setting a priority exits temporary top-priority
+        pinning for that provider.
         """
         with self._lock:
-            self._runtime_priorities[str(provider)] = int(priority)
+            key = str(provider)
+            self._pinned_top_order.pop(key, None)
+            self._runtime_priorities[key] = int(priority)
             self._routing_order_version += 1
             self._invalidate_snapshot_locked()
+
+    def set_provider_top_priority(self, provider: str, enabled: bool) -> Dict[str, Any]:
+        """Temporarily pin or unpin a provider to the highest effective priority.
+
+        Multiple providers may be pinned simultaneously: the most recently
+        pinned provider receives rank #1 (highest), the previous one rank #2,
+        and so on, always ahead of all non-pinned providers and explicit model
+        route priorities. Turning the pin off restores the provider's default
+        configured priority.
+        """
+        key = str(provider)
+        with self._lock:
+            if enabled:
+                self._pinned_top_seq += 1
+                self._pinned_top_order[key] = self._pinned_top_seq
+            else:
+                self._pinned_top_order.pop(key, None)
+                self._runtime_priorities.pop(key, None)
+            self._routing_order_version += 1
+            self._invalidate_snapshot_locked()
+            top_prios, top_ranks = self._top_priority_maps()
+            pcfg = (self.cfg.get("providers") or {}).get(key) or {}
+            try:
+                configured = int(pcfg.get("priority", 0) or 0)
+            except Exception:
+                configured = 0
+            return {
+                "provider": key,
+                "top_priority": key in top_prios,
+                "top_priority_rank": top_ranks.get(key),
+                "priority": self._provider_priority(key),
+                "configured_priority": configured,
+            }
 
     def update_provider_weight(self, provider: str, weight: int) -> None:
         """Hot-update a single provider's weight (used in weighted_rr mode)."""
@@ -1572,7 +1629,7 @@ class UpstreamRouter:
             self._invalidate_snapshot_locked()
 
     def clear_runtime_overrides(self, provider: Optional[str] = None) -> None:
-        """Clear runtime priority/weight overrides.
+        """Clear runtime priority/weight/top-priority overrides.
 
         If *provider* is given, only that provider's overrides are cleared.
         Otherwise all overrides are removed.
@@ -1581,11 +1638,71 @@ class UpstreamRouter:
             if provider is None:
                 self._runtime_priorities.clear()
                 self._runtime_weights.clear()
+                self._pinned_top_order.clear()
             else:
-                self._runtime_priorities.pop(str(provider), None)
-                self._runtime_weights.pop(str(provider), None)
+                key = str(provider)
+                self._runtime_priorities.pop(key, None)
+                self._runtime_weights.pop(key, None)
+                self._pinned_top_order.pop(key, None)
             self._routing_order_version += 1
             self._invalidate_snapshot_locked()
+
+    def _top_priority_maps(self) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """Return (effective_priority_by_provider, rank_by_provider) for pinned providers.
+
+        Cached by ``_routing_order_version`` for O(1) hot-path lookups.
+        """
+        if not self._pinned_top_order:
+            return {}, {}
+        ver = self._routing_order_version
+        if self._top_priority_cache_ver == ver:
+            return self._top_priority_cache
+        pinned_snapshot = dict(self._pinned_top_order)
+        if not pinned_snapshot:
+            return {}, {}
+        max_base = 0
+        providers_cfg = self.cfg.get("providers") or {}
+        for _name, pcfg in providers_cfg.items():
+            try:
+                val = int((pcfg or {}).get("priority", 0) or 0)
+                if val > max_base:
+                    max_base = val
+            except Exception:
+                pass
+        for _name, val in dict(self._runtime_priorities).items():
+            try:
+                iv = int(val)
+                if iv > max_base:
+                    max_base = iv
+            except Exception:
+                pass
+        routes = (self.cfg.get("models") or {}).get("routes") or {}
+        if isinstance(routes, dict):
+            for route in routes.values():
+                if not isinstance(route, dict):
+                    continue
+                for entry in (route.get("providers") or []):
+                    if isinstance(entry, dict) and entry.get("priority") is not None:
+                        try:
+                            iv = int(entry.get("priority"))
+                            if iv > max_base:
+                                max_base = iv
+                        except Exception:
+                            pass
+        # Sort ascending by pin sequence: oldest pinned gets +100, newest gets +N*100.
+        # 100-point gap exceeds the maximum auto health/EWMA penalty (45 points),
+        # guaranteeing LIFO ordering even under degraded health in auto mode.
+        ordered = sorted(pinned_snapshot.items(), key=lambda kv: kv[1])
+        total = len(ordered)
+        prio_map: Dict[str, int] = {}
+        rank_map: Dict[str, int] = {}
+        for idx, (name, _seq) in enumerate(ordered):
+            prio_map[name] = max_base + (idx + 1) * 100
+            rank_map[name] = total - idx
+        result = (prio_map, rank_map)
+        self._top_priority_cache = result
+        self._top_priority_cache_ver = ver
+        return result
 
     def _auto_adjusted_priority(self, provider: str, base_priority: int) -> int:
         """Adjust provider priority based on health scores and live inline EWMA.
@@ -1619,6 +1736,10 @@ class UpstreamRouter:
         )
 
     def _provider_priority(self, provider: str, override: Optional[Any] = None) -> int:
+        top_prios, _top_ranks = self._top_priority_maps()
+        tp = top_prios.get(provider)
+        if tp is not None:
+            return tp
         if override is not None:
             try:
                 return int(override)
@@ -1849,6 +1970,21 @@ class UpstreamRouter:
             return selected
 
         selected = []
+        if self._pinned_top_order and self._format_preference(canonical_model) == "priority_first":
+            top_prios, _ = self._top_priority_maps()
+            pinned_tagged = [
+                (name, w, prio, fmt, 0) for (name, w, prio, fmt) in native if name in top_prios
+            ] + [
+                (name, w, prio, fmt, 1) for (name, w, prio, fmt) in fallback if name in top_prios
+            ]
+            if pinned_tagged:
+                ordered_pinned = sorted(enumerate(pinned_tagged), key=lambda entry: (-entry[1][2], entry[1][4], entry[0]))
+                providers_cfg = self.cfg.get("providers") or {}
+                for _idx, (name, _w, _priority, upstream_format, _native_flag) in ordered_pinned:
+                    keys = (providers_cfg.get(name) or {}).get("keys") or []
+                    selected.extend([(name, upstream_format)] * max(1, len(keys)))
+                native = [item for item in native if item[0] not in top_prios]
+                fallback = [item for item in fallback if item[0] not in top_prios]
         if native:
             rotation_key = f"{canonical_model}|native|{client_format}|{','.join(format_order)}"
             selected.extend(
@@ -1915,22 +2051,34 @@ class UpstreamRouter:
                 expanded.extend([(name, upstream_format)] * count)
             return expanded
 
+        pinned_prefix: List[Tuple[str, str]] = []
+        if self._pinned_top_order:
+            top_prios, _ = self._top_priority_maps()
+            pinned_items = [item for item in items if item[0] in top_prios]
+            if pinned_items:
+                ordered_pinned = sorted(enumerate(pinned_items), key=lambda entry: (-entry[1][2], entry[0]))
+                providers_cfg = self.cfg.get("providers") or {}
+                for _idx, (name, _w, _priority, upstream_format) in ordered_pinned:
+                    keys = (providers_cfg.get(name) or {}).get("keys") or []
+                    pinned_prefix.extend([(name, upstream_format)] * max(1, len(keys)))
+                items = [item for item in items if item[0] not in top_prios]
+
         expanded: List[Tuple[str, str]] = []
         for name, w, _priority, upstream_format in items:
             count = max(1, w) if provider_select == "weighted_rr" else 1
             expanded.extend([(name, upstream_format)] * count)
         if not expanded:
-            return []
+            return pinned_prefix
         if provider_select == "random":
             seed = int(hashlib.sha256(random_key.encode("utf-8")).hexdigest()[:16], 16)
             rng = random.Random(seed)
             rng.shuffle(expanded)
-            return expanded
+            return pinned_prefix + expanded
         with self._lock:
             idx = self._rr_model.get(rotation_key, 0) % len(expanded)
             if mutate_rotation:
                 self._rr_model[rotation_key] = (idx + 1) % len(expanded)
-        return expanded[idx:] + expanded[:idx]
+        return pinned_prefix + expanded[idx:] + expanded[:idx]
 
     def preview_model_routing(
         self,

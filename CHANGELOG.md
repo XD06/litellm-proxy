@@ -6,6 +6,12 @@
 
 ## [未发布]
 
+### 新增
+- **供应商「临时最高优先级」开关**（[router.py](router.py)、[admin_routes.py](admin_routes.py)、[app.js](dashboard_src/src/app.js)、[i18n.js](dashboard_src/src/i18n.js)、[styles.css](dashboard_src/src/styles.css)）：
+  - 在供应商抽屉「路由」页签（紧邻「热更新优先级」与「参与默认路由池」）新增胶囊开关卡片「临时最高优先级」，调用 `PATCH /-/admin/providers/{provider}/priority`（`{"top_priority": true|false}` / `{"reset": true}`）。
+  - 纯运行时内存态生效（不改写 `config.json` / `runtime_config.json`，进程重启自动恢复默认配置值，热重载配置期间通过 `migrate_state_from` 保留）；支持多供应商同时开启并按**后开优先（LIFO）**动态分配置顶序位 `#1`、`#2`…（每档步进 `+100`，压过显式模型路由优先级、`auto` 健康扣分与轮询/随机模式），关闭后即刻恢复该供应商原配置优先级。
+  - 顶部路由优先级 KPI 卡、供应商列表卡片与表格行同步展示 `置顶 #N` 标识，模型路由预览标注 `priority_source: "top_priority"`。
+
 ### 优化
 - **控制台概览可视化、用量统计重构与全站响应式打磨**（[index.html](dashboard/index.html)、[app.js](dashboard_src/src/app.js)、[styles.css](dashboard_src/src/styles.css)）：
   - **概览页微视觉增强**：前 3 张 KPI 卡（Token 总量 / 成功率 / 首字节延迟）新增轻量内联 SVG 迷你柱状趋势动画（`kettu-kpi-spark`），第 4 张（可用 API Key 槽位）新增线性可用率进度条（`kettu-kpi-bar`）；「模型用量排行」左侧 `#1..#5` 排名徽章替换为模型品牌图标（`modelBrandIconMarkup`），保持原有纯白简约卡片基调。

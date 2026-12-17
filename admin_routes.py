@@ -1688,7 +1688,39 @@ class AdminRoutesMixin:
                 provider = parts[1]
                 if provider not in (CONFIG.get("providers") or {}):
                     return self._resp_json({"error": {"message": f"unknown provider: {provider}"}}, 404)
-                priority = int((body or {}).get("priority", 0))
+                payload = body or {}
+                if "top_priority" in payload:
+                    enabled = bool(payload.get("top_priority"))
+                    info = ROUTER.set_provider_top_priority(provider, enabled)
+                    self._audit_admin_event(
+                        "provider_top_priority_updated",
+                        target=f"{provider}/priority",
+                        detail={"top_priority": enabled, "priority": info["priority"], "rank": info["top_priority_rank"]},
+                    )
+                    return self._resp_json({
+                        "action": "provider_top_priority_updated",
+                        "provider": provider,
+                        "top_priority": info["top_priority"],
+                        "top_priority_rank": info["top_priority_rank"],
+                        "priority": info["priority"],
+                        "configured_priority": info["configured_priority"],
+                        "hot_reload": True,
+                        "router": ROUTER.snapshot(),
+                    })
+                if payload.get("reset") or ("priority" in payload and payload.get("priority") is None):
+                    ROUTER.clear_runtime_overrides(provider)
+                    snap = ROUTER.snapshot()
+                    p_snap = (snap.get("providers") or {}).get(provider) or {}
+                    restored = int(p_snap.get("priority", 0) or 0)
+                    self._audit_admin_event("provider_priority_hot_reset", target=f"{provider}/priority", detail={"priority": restored})
+                    return self._resp_json({
+                        "action": "provider_priority_reset",
+                        "provider": provider,
+                        "priority": restored,
+                        "hot_reload": True,
+                        "router": snap,
+                    })
+                priority = int(payload.get("priority", 0))
                 ROUTER.update_provider_priority(provider, priority)
                 self._audit_admin_event("provider_priority_hot_updated", target=f"{provider}/priority", detail={"priority": priority})
                 return self._resp_json({

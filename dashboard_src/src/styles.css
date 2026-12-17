@@ -32597,6 +32597,33 @@ button.key-card-group:focus-visible { outline: 2px solid var(--accent); outline-
   cursor: help;
 }
 .provider-model-group-count svg { width: 12px; height: 12px; flex: none; }
+.provider-top-priority-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border: 1px solid #fde68a;
+  border-radius: 999px;
+  background: #fffbeb;
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.provider-routing-card.is-top-priority {
+  border-color: #fde68a;
+  background: #fffdf7;
+}
+.provider-routing-card.is-top-priority .provider-routing-icon {
+  color: #b45309;
+  background: #fef3c7;
+  border-color: #fde68a;
+}
+.provider-routing-card.is-top-priority .format-route-switch.is-on {
+  border-color: #18181b;
+  background: #18181b;
+}
 .provider-model-group-count span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .provider-model-row-main .provider-model-group-count { margin-top: 3px; }
 .model-chip-toggle .provider-model-group-count { gap: 3px; padding: 0 5px; line-height: 14px; }

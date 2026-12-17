@@ -1287,6 +1287,59 @@ class AdminApiTests(unittest.TestCase):
         self.assertEqual(body["router"]["providers"]["alpha"]["priority"], 90)
         self.assertTrue(body["router"]["providers"]["alpha"]["priority_override_active"])
 
+    def test_provider_priority_top_priority_toggle_and_reset(self):
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {},
+            "providers": {
+                "alpha": {
+                    "base_url": "https://alpha.example",
+                    "keys": ["raw-alpha-key"],
+                    "enabled": True,
+                    "priority": 10,
+                },
+                "beta": {
+                    "base_url": "https://beta.example",
+                    "keys": ["raw-beta-key"],
+                    "enabled": True,
+                    "priority": 393,
+                },
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        headers = {"Content-Type": "application/json", "X-Admin-Key": "admin-secret"}
+        runtime_router = UpstreamRouter(manager.config)
+
+        with self.runtime_config(manager), patch.object(sse2json, "ROUTER", runtime_router):
+            # Pin alpha -> #1 above beta (393)
+            s1, b1 = self.patch_json("/-/admin/providers/alpha/priority", {"top_priority": True}, headers=headers)
+            self.assertEqual(s1, 200)
+            self.assertTrue(b1["top_priority"])
+            self.assertEqual(b1["top_priority_rank"], 1)
+            self.assertGreater(b1["priority"], 393)
+            self.assertEqual(b1["configured_priority"], 10)
+
+            # Pin beta -> beta becomes #1, alpha becomes #2
+            s2, b2 = self.patch_json("/-/admin/providers/beta/priority", {"top_priority": True}, headers=headers)
+            self.assertEqual(s2, 200)
+            self.assertEqual(b2["top_priority_rank"], 1)
+            self.assertEqual(b2["router"]["providers"]["beta"]["top_priority_rank"], 1)
+            self.assertEqual(b2["router"]["providers"]["alpha"]["top_priority_rank"], 2)
+
+            # Unpin beta -> restores beta default 393; alpha back to #1
+            s3, b3 = self.patch_json("/-/admin/providers/beta/priority", {"top_priority": False}, headers=headers)
+            self.assertEqual(s3, 200)
+            self.assertFalse(b3["top_priority"])
+            self.assertEqual(b3["priority"], 393)
+            self.assertEqual(b3["router"]["providers"]["alpha"]["top_priority_rank"], 1)
+
+            # Reset alpha -> restores alpha default 10
+            s4, b4 = self.patch_json("/-/admin/providers/alpha/priority", {"reset": True}, headers=headers)
+            self.assertEqual(s4, 200)
+            self.assertEqual(b4["priority"], 10)
+            self.assertFalse(b4["router"]["providers"]["alpha"]["top_priority_active"])
+            self.assertFalse(b4["router"]["providers"]["alpha"]["priority_override_active"])
+
     def test_client_models_uses_saved_capabilities_without_upstream_fetch(self):
         cfg = {
             "server": {"admin_key": "admin-secret"},

@@ -47,6 +47,10 @@
 * **`GET /-/admin/providers`**：获取所有供应商配置、Key 数量及实时健康状态。
 * **`POST /-/admin/providers`**：新增供应商。
 * **`PATCH /-/admin/providers/{provider}`**：更新指定供应商基础信息（`base_url`, `priority`, `weight`, `enabled` 等）。`formats` 支持第四键 `google_generate`（path 模板含 `{model}`，由路由逐 attempt 替换；鉴权自动用 `x-goog-api-key`）。
+* **`PATCH /-/admin/providers/{provider}/priority`**：轻量热更新指定供应商的运行时优先级（无需重载配置，重启后自动恢复配置值）：
+  * `{"priority": 90}`：热覆写该供应商运行时优先级（同时退出临时置顶状态）。
+  * `{"top_priority": true|false}`：开启/关闭**临时最高优先级**。允许多个供应商同时开启，按**后开优先**（LIFO）依次排为置顶 `#1`、`#2`…，压过其他供应商及显式模型路由优先级；关闭后立即恢复配置默认优先级。
+  * `{"reset": true}`：清除该供应商的运行时优先级覆写与临时置顶，恢复默认配置值。
 * **`DELETE /-/admin/providers/{provider}`**：删除供应商。
 
 ### 2.3 密钥管理 (Keys)

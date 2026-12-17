@@ -64,6 +64,114 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(after["configured_priority"], 10)
         self.assertTrue(after["priority_override_active"])
 
+    def test_temporary_top_priority_lifo_order_and_restore(self):
+        cfg = base_config()
+        cfg["routing"]["provider_select"] = "priority_failover"
+        cfg["routing"]["max_attempts"] = 6
+        cfg["providers"]["alpha"]["priority"] = 10
+        cfg["providers"]["beta"]["priority"] = 80
+        cfg["providers"]["gamma"] = {
+            "base_url": "https://gamma.example",
+            "keys": ["gamma-key"],
+            "enabled": True,
+            "priority": 40,
+            "formats": {"chat_completions": {"enabled": True, "path": "/v1/chat/completions"}},
+        }
+        cfg["routing"]["default_provider_pool"] = ["alpha", "beta", "gamma"]
+        router = UpstreamRouter(cfg)
+
+        # Pin alpha first -> alpha becomes #1 (above beta=80)
+        info_a = router.set_provider_top_priority("alpha", True)
+        self.assertTrue(info_a["top_priority"])
+        self.assertEqual(info_a["top_priority_rank"], 1)
+        self.assertGreater(info_a["priority"], 80)
+        order1 = [a.provider for a in router.iter_attempts("any-model", False, "req-top-1")]
+        self.assertEqual(order1[0], "alpha")
+
+        # Pin gamma next -> gamma becomes #1, alpha becomes #2, beta remains normal
+        info_g = router.set_provider_top_priority("gamma", True)
+        self.assertEqual(info_g["top_priority_rank"], 1)
+        snap = router.snapshot()["providers"]
+        self.assertEqual(snap["gamma"]["top_priority_rank"], 1)
+        self.assertEqual(snap["alpha"]["top_priority_rank"], 2)
+        self.assertFalse(snap["beta"]["top_priority_active"])
+        self.assertGreater(snap["gamma"]["priority"], snap["alpha"]["priority"])
+        order2 = [a.provider for a in router.iter_attempts("any-model", False, "req-top-2")]
+        self.assertEqual(order2[:2], ["gamma", "alpha"])
+
+        # Unpin gamma -> gamma restores configured priority 40; alpha becomes #1 again
+        off_g = router.set_provider_top_priority("gamma", False)
+        self.assertFalse(off_g["top_priority"])
+        self.assertEqual(off_g["priority"], 40)
+        self.assertEqual(off_g["configured_priority"], 40)
+        snap2 = router.snapshot()["providers"]
+        self.assertFalse(snap2["gamma"]["top_priority_active"])
+        self.assertFalse(snap2["gamma"]["priority_override_active"])
+        self.assertEqual(snap2["alpha"]["top_priority_rank"], 1)
+        order3 = [a.provider for a in router.iter_attempts("any-model", False, "req-top-3")]
+        self.assertEqual(order3[0], "alpha")
+
+        # Unpin alpha -> restores configured priority 10; beta (80) wins again
+        off_a = router.set_provider_top_priority("alpha", False)
+        self.assertEqual(off_a["priority"], 10)
+        order4 = [a.provider for a in router.iter_attempts("any-model", False, "req-top-4")]
+        self.assertEqual(order4[0], "beta")
+
+        # Pinning the already-highest provider (beta=80) must still raise above its own 80
+        info_b = router.set_provider_top_priority("beta", True)
+        self.assertGreater(info_b["priority"], 80)
+        self.assertEqual(info_b["top_priority_rank"], 1)
+
+    def test_temporary_top_priority_overrides_explicit_route_auto_penalty_and_rr(self):
+        cfg = base_config()
+        cfg["routing"]["provider_select"] = "auto"
+        cfg["routing"]["max_attempts"] = 4
+        cfg["providers"]["alpha"]["priority"] = 5
+        cfg["providers"]["beta"]["priority"] = 90
+        cfg["models"]["routes"] = {
+            "gpt-5": {
+                "providers": [
+                    {"name": "beta", "priority": 500},
+                    {"name": "alpha", "priority": 1},
+                ]
+            }
+        }
+        router = UpstreamRouter(cfg)
+        # Degrade alpha health score heavily in auto mode (-20 penalty)
+        router.update_health_scores({"providers": {"alpha": {"score": 10}, "beta": {"score": 99}}})
+        router.set_provider_top_priority("alpha", True)
+
+        # Must beat explicit model route priority (500) AND auto health penalty
+        order = [a.provider for a in router.iter_attempts("gpt-5", False, "req-top-route")]
+        self.assertEqual(order[0], "alpha")
+        preview = router.model_routing_overview("gpt-5", ["alpha", "beta"])["providers"]
+        self.assertEqual(preview["alpha"]["priority_source"], "top_priority")
+        self.assertGreater(preview["alpha"]["effective_priority"], preview["beta"]["effective_priority"])
+
+        # Preserved across migrate_state_from hot reload, NOT serialized into dump_state
+        dumped = router.dump_state()
+        self.assertNotIn("pinned_top", dumped)
+        reloaded = UpstreamRouter(cfg)
+        reloaded.migrate_state_from(router)
+        self.assertTrue(reloaded.snapshot()["providers"]["alpha"]["top_priority_active"])
+        fresh_restart = UpstreamRouter(cfg)
+        fresh_restart.load_state(dumped)
+        self.assertFalse(fresh_restart.snapshot()["providers"]["alpha"]["top_priority_active"])
+
+        # Also takes precedence in round_robin mode
+        cfg["routing"]["provider_select"] = "round_robin"
+        rr_router = UpstreamRouter(cfg)
+        rr_router.set_provider_top_priority("alpha", True)
+        for idx in range(3):
+            rr_order = [a.provider for a in rr_router.iter_attempts("any-model", False, f"req-rr-{idx}")]
+            self.assertEqual(rr_order[0], "alpha")
+
+        # Manual numeric priority override clears top_priority pin cleanly
+        rr_router.update_provider_priority("alpha", 77)
+        snap_after = rr_router.snapshot()["providers"]["alpha"]
+        self.assertFalse(snap_after["top_priority_active"])
+        self.assertEqual(snap_after["priority"], 77)
+
     def test_priority_failover_prefers_high_priority_provider_and_orders_keys_as_fallbacks(self):
         cfg = base_config()
         cfg["routing"]["provider_select"] = "priority_failover"

@@ -6499,7 +6499,7 @@ import {
         <div class="provider-kpi-meta">
           ${view.formatNames.length ? view.formatNames.map(formatChip).join("") : `<span class="provider-kpi-muted">${escapeHtml(t("prov.no_formats"))}</span>`}
           <span class="provider-kpi-sep">·</span>
-          <span title="Priority ${view.priority}">P${view.priority}</span>
+          <span title="Priority ${view.priority}">P${view.priority}</span>${view.runtime.top_priority_active ? `<span class="provider-top-priority-tag">${escapeHtml(t("prov.routing.top_priority_short", { rank: fmtInt(view.runtime.top_priority_rank || 1) }))}</span>` : ""}
           <span class="provider-kpi-sep">·</span>
           <span>${escapeHtml(t("prov.meta_models", { count: modelText }))}</span>
           <span class="provider-kpi-sep">·</span>
@@ -6602,7 +6602,7 @@ import {
           ${providerBrandIconMarkup(view.name, iconSvg("server"))}
           <div class="provider-list-name-text">
             <strong title="${escapeHtml(view.name)}">${escapeHtml(view.name)}</strong>
-            <small>${view.formatNames.length ? view.formatNames.map(formatChip).join("") : `<span class="provider-list-muted">${escapeHtml(t("prov.no_formats"))}</span>`}<span class="priority-chip prio-${view.priority >= 10 ? "hi" : view.priority >= 5 ? "mid" : "lo"}" title="Priority ${view.priority}">P${view.priority}</span></small>
+            <small>${view.formatNames.length ? view.formatNames.map(formatChip).join("") : `<span class="provider-list-muted">${escapeHtml(t("prov.no_formats"))}</span>`}<span class="priority-chip prio-${view.priority >= 10 ? "hi" : view.priority >= 5 ? "mid" : "lo"}" title="Priority ${view.priority}">P${view.priority}</span>${view.runtime.top_priority_active ? `<span class="provider-top-priority-tag">${escapeHtml(t("prov.routing.top_priority_short", { rank: fmtInt(view.runtime.top_priority_rank || 1) }))}</span>` : ""}</small>
           </div>
         </td>
         <td>${providerHealthPill(view)}</td>
@@ -7391,6 +7391,73 @@ import {
       details.dataset.boundroutingcontext = "1";
       details.addEventListener("toggle", () => {
         state.providerRoutingContextOpen = details.open;
+      });
+    });
+    root.querySelectorAll("[data-provider-top-priority-toggle]").forEach((switchEl) => {
+      if (switchEl.dataset.boundtopprioritytoggle) return;
+      switchEl.dataset.boundtopprioritytoggle = "1";
+      const toggleTopPriority = async () => {
+        const provider = switchEl.dataset.providerTopPriorityToggle || "";
+        if (!provider) return;
+        const resourceKey = `provider-priority:${provider}`;
+        if (pendingRuntimeMutations.has(resourceKey)) return;
+        pendingRuntimeMutations.add(resourceKey);
+        const runtime = state.data.status?.router?.providers?.[provider];
+        const prevTop = Boolean(runtime?.top_priority_active);
+        const prevRank = runtime?.top_priority_rank ?? null;
+        const prevPriority = runtime?.priority;
+        const prevOverride = runtime?.priority_override_active;
+        const nextTop = !prevTop;
+        if (runtime) {
+          runtime.top_priority_active = nextTop;
+          runtime.priority_override_active = nextTop;
+          if (!nextTop && runtime.configured_priority !== undefined) {
+            runtime.priority = runtime.configured_priority;
+            runtime.top_priority_rank = null;
+          }
+        }
+        state.forceProvidersRender = true;
+        renderAll();
+        renderProviderDrawer({ force: true });
+        const currentSwitch = () => root.querySelector(`[data-provider-top-priority-toggle="${CSS.escape(provider)}"]`);
+        setMutationBusy(currentSwitch(), true);
+        try {
+          const result = await apiPatch(`/-/admin/providers/${encodeURIComponent(provider)}/priority`, { top_priority: nextTop });
+          applyMutationResult(result, { drawer: true });
+          const effPriority = Number(result?.priority ?? runtime?.priority ?? 0);
+          const cfgPriority = Number(result?.configured_priority ?? runtime?.configured_priority ?? 0);
+          const rank = Number(result?.top_priority_rank || 1);
+          setNotice(
+            nextTop
+              ? t("notice.top_priority_on", { provider, rank: fmtInt(rank), priority: fmtInt(effPriority) })
+              : t("notice.top_priority_off", { provider, priority: fmtInt(cfgPriority) }),
+            "ok",
+          );
+          scheduleBackgroundRefresh({ quiet: true, preserveNotice: true });
+        } catch (err) {
+          if (runtime) {
+            runtime.top_priority_active = prevTop;
+            runtime.top_priority_rank = prevRank;
+            runtime.priority = prevPriority;
+            runtime.priority_override_active = prevOverride;
+          }
+          state.forceProvidersRender = true;
+          renderAll();
+          renderProviderDrawer({ force: true });
+          setNotice(t("notice.top_priority_failed", { error: err.message }), "bad");
+        } finally {
+          pendingRuntimeMutations.delete(resourceKey);
+          setMutationBusy(currentSwitch(), false);
+        }
+      };
+      switchEl.addEventListener("click", (event) => {
+        event.preventDefault();
+        toggleTopPriority();
+      });
+      switchEl.addEventListener("keydown", (event) => {
+        if (event.key !== " " && event.key !== "Enter") return;
+        event.preventDefault();
+        toggleTopPriority();
       });
     });
     root.querySelectorAll("[data-provider-pool-toggle]").forEach((switchEl) => {
@@ -8631,11 +8698,19 @@ import {
     const currentMode = routing.provider_select || "priority_failover";
     const inPool = defaultPool.includes(view.name);
     const priorityOverride = Boolean(view.runtime.priority_override_active);
+    const topPriorityActive = Boolean(view.runtime.top_priority_active);
+    const topPriorityRank = Number(view.runtime.top_priority_rank || 0);
+    const configuredPriority = Number(view.runtime.configured_priority ?? view.config?.priority ?? view.priority ?? 0);
+    const prioritySub = topPriorityActive
+      ? t("prov.routing.kpi_priority_top", { rank: fmtInt(topPriorityRank || 1), priority: fmtInt(configuredPriority) })
+      : priorityOverride
+      ? t("prov.routing.kpi_priority_override")
+      : t("prov.routing.kpi_priority_cfg");
     const ctxOpen = state.providerRoutingContextOpen ? " open" : "";
     return `
       <section class="provider-drawer-section provider-routing-workspace">
       <div class="provider-overview-kpis" role="list" aria-label="${escapeHtml(t("prov.tab_routing"))}">
-        ${providerOverviewMetric("arrow-up", t("prov.routing.kpi_priority"), fmtInt(view.priority), priorityOverride ? t("prov.routing.kpi_priority_override") : t("prov.routing.kpi_priority_cfg"), priorityOverride ? "warn" : "neutral")}
+        ${providerOverviewMetric("arrow-up", t("prov.routing.kpi_priority"), fmtInt(view.priority), prioritySub, priorityOverride ? "warn" : "neutral")}
         ${providerOverviewMetric("layers", t("prov.routing.kpi_pool"), inPool ? t("prov.routing.kpi_pool_in") : t("prov.routing.kpi_pool_out"), t("prov.routing.kpi_pool_hint"), inPool ? "ok" : "warn")}
         ${providerOverviewMetric("git-branch", t("prov.routing.kpi_routes"), fmtInt(routeRows.length), routeRows.length ? t("prov.routing.kpi_routes_hint") : t("prov.routing.kpi_routes_none"), routeRows.length ? "ok" : "neutral")}
         ${providerOverviewMetric("arrow-right-left", t("prov.routing.kpi_select"), providerRoutingSelectLabel(currentMode), String(currentMode || "-"), "neutral")}
@@ -8644,7 +8719,7 @@ import {
         <div class="provider-routing-priority">
           <span class="provider-routing-icon">${iconSvg("zap")}</span>
           <div class="provider-routing-priority-text">
-            <strong>${escapeHtml(t("prov.routing.priority_title"))} ${priorityOverride ? `<span class="badge warn">${escapeHtml(t("prov.routing.priority_badge_override"))}</span>` : `<span class="badge neutral">${escapeHtml(t("prov.routing.priority_badge_config"))}</span>`}</strong>
+            <strong>${escapeHtml(t("prov.routing.priority_title"))} ${topPriorityActive ? `<span class="badge warn">${escapeHtml(t("prov.routing.top_priority_badge_on", { rank: fmtInt(topPriorityRank || 1) }))}</span>` : priorityOverride ? `<span class="badge warn">${escapeHtml(t("prov.routing.priority_badge_override"))}</span>` : `<span class="badge neutral">${escapeHtml(t("prov.routing.priority_badge_config"))}</span>`}</strong>
             <small>${escapeHtml(t("prov.routing.priority_hint"))}</small>
           </div>
           <input class="control provider-routing-priority-input" type="number" min="-1000" max="1000" step="1" value="${escapeHtml(view.priority ?? 0)}"
@@ -8654,6 +8729,24 @@ import {
             data-hot-priority-apply="${escapeHtml(view.name)}"
             title="${escapeHtml(t("prov.routing.priority_apply", { priority: fmtInt(view.priority ?? 0) }))}"
             aria-label="${escapeHtml(t("prov.routing.priority_apply", { priority: fmtInt(view.priority ?? 0) }))}">${iconSvg("check")}</button>
+        </div>
+      </section>
+      <section class="provider-routing-card ${topPriorityActive ? "is-top-priority" : ""}">
+        <div class="provider-routing-pool provider-routing-top-priority">
+          <span class="provider-routing-icon">${iconSvg("arrow-up")}</span>
+          <div class="provider-routing-priority-text">
+            <strong>${escapeHtml(t("prov.routing.top_priority_title"))} ${topPriorityActive ? `<span class="badge warn">${escapeHtml(t("prov.routing.top_priority_badge_on", { rank: fmtInt(topPriorityRank || 1) }))}</span>` : `<span class="badge neutral">${escapeHtml(t("prov.routing.top_priority_badge_off"))}</span>`}</strong>
+            <small>${escapeHtml(t("prov.routing.top_priority_hint", { priority: fmtInt(configuredPriority) }))}</small>
+          </div>
+          <label class="format-route-switch provider-routing-pool-switch ${topPriorityActive ? "is-on" : ""}"
+            data-provider-top-priority-toggle="${escapeHtml(view.name)}"
+            role="switch"
+            aria-checked="${topPriorityActive ? "true" : "false"}"
+            tabindex="0"
+            title="${escapeHtml(t("prov.routing.top_priority_title"))}"
+            aria-label="${escapeHtml(t("prov.routing.top_priority_title"))}">
+            <span></span>
+          </label>
         </div>
       </section>
       <section class="provider-routing-card ${inPool ? "is-in-pool" : ""}">
@@ -12429,7 +12522,13 @@ import {
 
   function modelSupportPriorityBadge(item) {
     const priorityKnown = Number.isFinite(Number(item.effective_priority));
-    const sourceTag = item.priority_source === "model_route" ? t("model_usage.priority_route") : item.priority_source === "runtime_override" ? t("model_usage.priority_override") : "";
+    const sourceTag = item.priority_source === "top_priority"
+      ? t("model_usage.priority_top")
+      : item.priority_source === "model_route"
+      ? t("model_usage.priority_route")
+      : item.priority_source === "runtime_override"
+      ? t("model_usage.priority_override")
+      : "";
     const priorityTags = [sourceTag, item.auto_adjusted ? t("model_usage.priority_auto") : ""].filter(Boolean);
     if (!priorityKnown && !priorityTags.length) return "";
     return `<span class="support-priority mono" data-tip="${escapeHtml(t("model_usage.priority_tip"))}">${priorityKnown ? `P${escapeHtml(fmtInt(item.effective_priority))}` : "P?"}${priorityTags.map((tag) => `<em>${escapeHtml(tag)}</em>`).join("")}</span>`;
@@ -12796,6 +12895,8 @@ import {
     provider_models_disabled_updated: "cfg.audit_provider_models_disabled_updated",
     provider_models_refreshed: "cfg.audit_provider_models_refreshed",
     provider_priority_hot_updated: "cfg.audit_provider_priority_hot_updated",
+    provider_priority_hot_reset: "cfg.audit_provider_priority_hot_reset",
+    provider_top_priority_updated: "cfg.audit_provider_top_priority_updated",
     provider_updated: "cfg.audit_provider_updated",
     provider_weight_hot_updated: "cfg.audit_provider_weight_hot_updated",
     retry_updated: "cfg.audit_retry_updated",
@@ -13087,9 +13188,13 @@ import {
         const runtime = state.data.status?.router?.providers?.[provider];
         const previousPriority = runtime?.priority;
         const previousOverride = runtime?.priority_override_active;
+        const previousTop = runtime?.top_priority_active;
+        const previousTopRank = runtime?.top_priority_rank;
         if (runtime) {
           runtime.priority = priority;
           runtime.priority_override_active = true;
+          runtime.top_priority_active = false;
+          runtime.top_priority_rank = null;
         }
         state.forceProvidersRender = true;
         renderAll();
@@ -13105,6 +13210,8 @@ import {
           if (runtime) {
             runtime.priority = previousPriority;
             runtime.priority_override_active = previousOverride;
+            runtime.top_priority_active = previousTop;
+            runtime.top_priority_rank = previousTopRank;
           }
           state.forceProvidersRender = true;
           renderAll();
