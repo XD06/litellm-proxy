@@ -890,6 +890,22 @@ class UpstreamRouter:
             self._invalidate_snapshot_locked()
         return True
 
+    def is_provider_runtime_enabled(self, provider: str) -> bool:
+        ps = self._providers_state.get(str(provider))
+        return True if ps is None else bool(ps.runtime_enabled)
+
+    def runtime_enabled_key_indices(self, provider: str) -> Optional[List[int]]:
+        """Return indices of keys with runtime_enabled=True, or None if no keys configured."""
+        keys = ((self.cfg.get("providers") or {}).get(str(provider)) or {}).get("keys") or []
+        if not keys:
+            return None
+        out: List[int] = []
+        for idx in range(len(keys)):
+            ks = self._keys_state.get((str(provider), idx))
+            if ks is None or ks.runtime_enabled:
+                out.append(idx)
+        return out
+
     def clear_key_state(self, provider: str, key_index: Optional[int] = None) -> bool:
         providers_cfg = self.cfg.get("providers") or {}
         pcfg = providers_cfg.get(provider)

@@ -159,6 +159,12 @@ def parse_request(request: Dict[str, Any], report: ConversionReport) -> AgentReq
             agent.parameters[key] = request.get(key)
     if request.get("reasoning_effort") is not None:
         agent.reasoning = {"effort": request.get("reasoning_effort")}
+    elif isinstance(request.get("reasoning"), dict):
+        raw_reasoning = dict(request["reasoning"])
+        if raw_reasoning.get("enabled") is False:
+            agent.reasoning = {"type": "disabled"}
+        else:
+            agent.reasoning = raw_reasoning
     if isinstance(request.get("response_format"), dict):
         rf = dict(request.get("response_format") or {})
         if rf.get("type") == "json_schema" and isinstance(rf.get("json_schema"), dict):
@@ -340,15 +346,17 @@ def render_request(
         payload["top_p"] = request.top_p
     payload.update(request.parameters)
     if request.reasoning:
-        effort = str(request.reasoning.get("effort") or "").lower()
-        if not effort and request.reasoning.get("type") != "disabled":
-            try:
-                budget = int(request.reasoning.get("budget_tokens") or 0)
-            except (TypeError, ValueError):
-                budget = 0
-            effort = "low" if budget and budget <= 2048 else "high" if budget and budget > 8192 else "medium"
-        if effort:
-            payload["reasoning_effort"] = effort
+        effort = str(request.reasoning.get("effort") or "").strip().lower()
+        disabled = request.reasoning.get("type") == "disabled" or effort in ("off", "none", "disable")
+        if not disabled:
+            if not effort:
+                try:
+                    budget = int(request.reasoning.get("budget_tokens") or 0)
+                except (TypeError, ValueError):
+                    budget = 0
+                effort = "low" if budget and budget <= 2048 else "high" if budget and budget > 8192 else "medium"
+            if effort:
+                payload["reasoning_effort"] = effort
     if request.structured_output:
         structured = dict(request.structured_output)
         stype = structured.pop("type", "json_schema")

@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+### 优化
+- **禁用密钥/供应商实时同步 `/v1/models` 与控制台模型目录**（[router.py](router.py)、[model_registry.py](model_registry.py)、[admin_routes.py](admin_routes.py)、[app.js](dashboard_src/src/app.js)、[i18n.js](dashboard_src/src/i18n.js)、[styles.css](dashboard_src/src/styles.css)）：
+  - `POST /-/admin/providers/{provider}/keys/{index}/disable|enable` 与 `POST /-/admin/providers/{provider}/disable|enable` 立即触发 `model_registry.bump_models_version()`（同步置脏 union 快照并失效响应缓存）。
+  - `rebuild_models_union_snapshot`、`resolve_group_alias_table`、`default_hidden` 与 `client_key_model_catalog` 接入 `router` 的运行态禁用状态：单 Key 或供应商运行态禁用后，失去可用 Key 支持的模型与分组别名立即从 `/v1/models` 隐藏（未禁用任何 Key 时保持零开销快路径）；重新启用后秒级恢复。
+  - 控制台供应商卡片实时显示启用 Key 覆盖模型数（全禁时显示 `0/N`），供应商抽屉「模型」目录对失去可用 Key 的条目保留展示并灰显标注「密钥已禁用 / 提供商已停用」，同步扣除「可用模型」计数与分组路由汇总。
+- **跨格式思考强度转换加固与同 Key 兼容自愈重试**（[parameter_compatibility.py](parameter_compatibility.py)、[sse2json.py](sse2json.py)、[chat.py](conversion_core/codecs/chat.py)、[responses.py](conversion_core/codecs/responses.py)、[anthropic.py](conversion_core/codecs/anthropic.py)）：
+  - 前置防雷：Chat 解析兼容 `reasoning` 对象，Chat/Responses 渲染过滤 `off`/`none` 关闭语义；跨格式转 Anthropic 开启 `thinking` 时自动移除冲突的 `temperature ≠ 1` / `top_k` / `top_p < 0.95`，且不再无故附带易被中转站拒绝的 `output_config.effort`；模型路由 `reasoning_effort` 强制覆盖同步遵守同一约束。
+  - 同 Key 渐进自愈重试：新增 `alternate_reasoning_payload()` 并接入 JSON / Raw / Stream 三条上游调用链（最多 2 步同 Key 原地重试，不误冷却健康 Key）——按顺序处理 ① Anthropic 思考与采样参数冲突（保留 `thinking` 剥离冲突采样项）、② `output_config.effort` 不支持（保留 `thinking` 仅去 `effort`）、③ 枚举强度不支持先降档（`xhigh → high`、`minimal → low`）、④ 模型或网关不支持思考字段则精准剥离对应思考字段并记录诊断事件。
+
 ### 新增
 - **供应商「临时最高优先级」开关**（[router.py](router.py)、[admin_routes.py](admin_routes.py)、[app.js](dashboard_src/src/app.js)、[i18n.js](dashboard_src/src/i18n.js)、[styles.css](dashboard_src/src/styles.css)）：
   - 在供应商抽屉「路由」页签（紧邻「热更新优先级」与「参与默认路由池」）新增胶囊开关卡片「临时最高优先级」，调用 `PATCH /-/admin/providers/{provider}/priority`（`{"top_priority": true|false}` / `{"reset": true}`）。

@@ -1340,6 +1340,119 @@ class AdminApiTests(unittest.TestCase):
             self.assertFalse(b4["router"]["providers"]["alpha"]["top_priority_active"])
             self.assertFalse(b4["router"]["providers"]["alpha"]["priority_override_active"])
 
+    def test_disabling_key_or_provider_syncs_v1_models_and_catalog(self):
+        from proxy_utils import key_fingerprint
+
+        k0 = "sk-alpha-key-zero"
+        k1 = "sk-alpha-key-one"
+        fp0 = key_fingerprint(k0)
+        fp1 = key_fingerprint(k1)
+        cfg = {
+            "server": {"admin_key": "admin-secret"},
+            "models": {
+                "models_source": "union",
+                "provider_model_capabilities": {
+                    "alpha": {
+                        "status": "ok",
+                        "fetched_at": 100,
+                        "models": ["model-k0", "model-k1", "model-shared"],
+                        "canonical_map": {
+                            "model-k0": "model-k0",
+                            "model-k1": "model-k1",
+                            "model-shared": "model-shared",
+                        },
+                        "formats": ["chat_completions"],
+                    },
+                    "beta": {
+                        "status": "ok",
+                        "fetched_at": 100,
+                        "models": ["model-beta"],
+                        "canonical_map": {"model-beta": "model-beta"},
+                        "formats": ["chat_completions"],
+                    },
+                },
+                "provider_key_model_capabilities": {
+                    "alpha": {
+                        fp0: {
+                            "status": "ok",
+                            "models": ["model-k0", "model-shared"],
+                            "canonical_map": {"model-k0": "model-k0", "model-shared": "model-shared"},
+                        },
+                        fp1: {
+                            "status": "ok",
+                            "models": ["model-k1", "model-shared"],
+                            "canonical_map": {"model-k1": "model-k1", "model-shared": "model-shared"},
+                        },
+                    }
+                },
+            },
+            "providers": {
+                "alpha": {
+                    "base_url": "https://alpha.example",
+                    "keys": [k0, k1],
+                    "enabled": True,
+                    "key_groups": [
+                        {"id": "g0", "name": "Group 0", "priority": 2, "key_ids": [fp0[:10]], "alias_suffix": "-g0"},
+                        {"id": "g1", "name": "Group 1", "priority": 1, "key_ids": [fp1[:10]]},
+                    ],
+                },
+                "beta": {
+                    "base_url": "https://beta.example",
+                    "keys": ["sk-beta-key"],
+                    "enabled": True,
+                },
+            },
+        }
+        manager = config_manager.RuntimeConfigManager(cfg, overlay_path=self.temp_overlay_path())
+        headers = {"Content-Type": "application/json", "X-Admin-Key": "admin-secret"}
+        runtime_router = UpstreamRouter(manager.config)
+        sse2json.model_registry.clear_cache()
+
+        with self.runtime_config(manager), patch.object(sse2json, "ROUTER", runtime_router):
+            # Initially all models + g0 batch aliases are present
+            _, m0 = self.get_json("/v1/models", headers=headers)
+            ids0 = {item["id"] for item in m0["data"]}
+            self.assertTrue({"model-k0", "model-k1", "model-shared", "model-k0-g0", "model-beta"}.issubset(ids0))
+
+            # Disable key 0 -> model-k0 and g0 aliases disappear immediately, model-k1 & model-shared stay
+            v_before = sse2json.model_registry.models_version()
+            s_off, _ = self.post_json("/-/admin/providers/alpha/keys/0/disable", {}, headers=headers)
+            self.assertEqual(s_off, 200)
+            self.assertGreater(sse2json.model_registry.models_version(), v_before)
+            _, m1 = self.get_json("/v1/models", headers=headers)
+            ids1 = {item["id"] for item in m1["data"]}
+            self.assertNotIn("model-k0", ids1)
+            self.assertNotIn("model-k0-g0", ids1)
+            self.assertNotIn("model-shared-g0", ids1)
+            self.assertIn("model-k1", ids1)
+            self.assertIn("model-shared", ids1)
+            self.assertIn("model-beta", ids1)
+
+            # Disable key 1 as well (all alpha keys disabled) -> all alpha models disappear
+            s_off2, _ = self.post_json("/-/admin/providers/alpha/keys/1/disable", {}, headers=headers)
+            self.assertEqual(s_off2, 200)
+            _, m2 = self.get_json("/v1/models", headers=headers)
+            ids2 = {item["id"] for item in m2["data"]}
+            self.assertEqual(ids2, {"model-beta"})
+
+            # Re-enable key 0 -> model-k0, model-shared and g0 aliases immediately return
+            s_on, _ = self.post_json("/-/admin/providers/alpha/keys/0/enable", {}, headers=headers)
+            self.assertEqual(s_on, 200)
+            _, m3 = self.get_json("/v1/models", headers=headers)
+            ids3 = {item["id"] for item in m3["data"]}
+            self.assertIn("model-k0", ids3)
+            self.assertIn("model-k0-g0", ids3)
+            self.assertIn("model-shared", ids3)
+            self.assertNotIn("model-k1", ids3)
+
+            # Runtime disable whole provider beta -> model-beta disappears immediately
+            s_poff, _ = self.post_json("/-/admin/providers/beta/disable", {}, headers=headers)
+            self.assertEqual(s_poff, 200)
+            _, m4 = self.get_json("/v1/models", headers=headers)
+            ids4 = {item["id"] for item in m4["data"]}
+            self.assertNotIn("model-beta", ids4)
+            self.assertIn("model-k0", ids4)
+
     def test_client_models_uses_saved_capabilities_without_upstream_fetch(self):
         cfg = {
             "server": {"admin_key": "admin-secret"},

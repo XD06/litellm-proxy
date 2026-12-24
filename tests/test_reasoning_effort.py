@@ -178,5 +178,194 @@ class EmptyOutputFallbackFlag(unittest.TestCase):
         self.assertFalse(sse2json._empty_output_fallback_enabled(cfg))
 
 
+class ReasoningConversionAndCompatRetryTests(unittest.TestCase):
+    def test_chat_to_anthropic_drops_conflicting_sampling_and_effort_config(self):
+        from conversion_core import prepare_request
+
+        result = prepare_request(
+            "chat_completions",
+            "anthropic_messages",
+            {
+                "model": "claude-sonnet-4-5",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8192,
+                "temperature": 0.7,
+                "top_p": 0.8,
+                "reasoning_effort": "high",
+            },
+            resolve_model=lambda m: m,
+        )
+        payload = result.payload
+        self.assertEqual(payload["thinking"], {"type": "enabled", "budget_tokens": 8191})
+        self.assertNotIn("temperature", payload)
+        self.assertNotIn("top_p", payload)
+        self.assertNotIn("output_config", payload)
+
+    def test_chat_and_responses_drop_disabled_effort_tokens(self):
+        from conversion_core import prepare_request
+
+        chat_off = prepare_request(
+            "responses",
+            "chat_completions",
+            {"model": "gpt-5", "input": "hi", "reasoning": {"effort": "off"}},
+            resolve_model=lambda m: m,
+        ).payload
+        self.assertNotIn("reasoning_effort", chat_off)
+
+        resp_off = prepare_request(
+            "chat_completions",
+            "responses",
+            {"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+            resolve_model=lambda m: m,
+        ).payload
+        self.assertNotIn("reasoning", resp_off)
+
+        anth_off = prepare_request(
+            "chat_completions",
+            "anthropic_messages",
+            {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"},
+            resolve_model=lambda m: m,
+        ).payload
+        self.assertNotIn("thinking", anth_off)
+
+        anth_disabled = prepare_request(
+            "chat_completions",
+            "anthropic_messages",
+            {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}], "reasoning": {"enabled": False}},
+            resolve_model=lambda m: m,
+        ).payload
+        self.assertEqual(anth_disabled.get("thinking"), {"type": "disabled"})
+
+    def test_anthropic_override_strips_conflicting_temperature_and_top_k(self):
+        payload = {"max_tokens": 8192, "temperature": 0.5, "top_k": 40}
+        sse2json._apply_reasoning_effort_override(
+            payload, sse2json.ANTHROPIC, "test-model", _config_with_route("high")
+        )
+        self.assertIn("thinking", payload)
+        self.assertNotIn("temperature", payload)
+        self.assertNotIn("top_k", payload)
+
+    def test_alternate_reasoning_payload_all_tiers(self):
+        from parameter_compatibility import alternate_reasoning_payload
+
+        # Tier 1: Anthropic thinking + temperature conflict keeps thinking
+        res1 = alternate_reasoning_payload(
+            {"model": "claude", "thinking": {"type": "enabled", "budget_tokens": 4096}, "temperature": 0.7},
+            upstream_format="anthropic_messages",
+            status=400,
+            error_body='{"error":{"message":"temperature may only be set to 1 when thinking is enabled"}}',
+        )
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1[1], "thinking_sampling_strip_retry")
+        self.assertIn("thinking", res1[0])
+        self.assertNotIn("temperature", res1[0])
+
+        # Tier 2: Anthropic output_config.effort rejected keeps thinking
+        res2 = alternate_reasoning_payload(
+            {"model": "claude", "thinking": {"type": "enabled", "budget_tokens": 4096}, "output_config": {"effort": "high"}},
+            upstream_format="anthropic_messages",
+            status=400,
+            error_body='{"error":{"message":"output_config: Extra inputs are not permitted"}}',
+        )
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2[1], "output_config_strip_retry")
+        self.assertIn("thinking", res2[0])
+        self.assertNotIn("output_config", res2[0])
+
+        # Tier 3: Invalid enum value downgrades xhigh -> high before stripping
+        res3 = alternate_reasoning_payload(
+            {"model": "o3", "reasoning_effort": "xhigh"},
+            upstream_format="chat_completions",
+            status=400,
+            error_body='{"error":{"message":"Invalid value for reasoning_effort: expected one of low, medium, high"}}',
+        )
+        self.assertIsNotNone(res3)
+        self.assertEqual(res3[1], "reasoning_effort_downgrade_retry")
+        self.assertEqual(res3[0]["reasoning_effort"], "high")
+
+        # Tier 4: Model does not support reasoning_effort -> strips cleanly
+        res4 = alternate_reasoning_payload(
+            {"model": "gpt-4o", "reasoning_effort": "high"},
+            upstream_format="chat_completions",
+            status=400,
+            error_body='{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}',
+        )
+        self.assertIsNotNone(res4)
+        self.assertEqual(res4[1], "reasoning_field_strip_retry")
+        self.assertNotIn("reasoning_effort", res4[0])
+
+        # Tier 4 for Google thinkingConfig
+        res_g = alternate_reasoning_payload(
+            {"generationConfig": {"temperature": 0.7, "thinkingConfig": {"thinkingBudget": 8192}}},
+            upstream_format="google_generate",
+            status=400,
+            error_body='{"error":{"message":"Thinking is not supported by this model (thinkingConfig invalid)"}}',
+        )
+        self.assertIsNotNone(res_g)
+        self.assertEqual(res_g[1], "reasoning_field_strip_retry")
+        self.assertNotIn("thinkingConfig", res_g[0]["generationConfig"])
+        self.assertEqual(res_g[0]["generationConfig"]["temperature"], 0.7)
+
+        # Unrelated 400 returns None (no false positives)
+        res_none = alternate_reasoning_payload(
+            {"model": "gpt-4o", "reasoning_effort": "high"},
+            upstream_format="chat_completions",
+            status=400,
+            error_body='{"error":{"message":"model gpt-4o not found"}}',
+        )
+        self.assertIsNone(res_none)
+
+    def test_request_json_compat_retry_progressive_downgrade_then_strip(self):
+        import io
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from router import Attempt
+
+        attempt = Attempt(
+            request_id="req-compat-1",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="sk-test",
+            url="https://alpha.example/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-test"},
+            provider_model="gpt-4o",
+            upstream_format="chat_completions",
+            canonical_model="gpt-4o",
+        )
+        seen_payloads = []
+
+        def fake_request(_attempt, req_payload, **_kwargs):
+            seen_payloads.append(dict(req_payload))
+            if req_payload.get("reasoning_effort") == "xhigh":
+                raise HTTPError(
+                    attempt.url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"Invalid value for reasoning_effort: expected one of low, medium, high"}}'),
+                )
+            if "reasoning_effort" in req_payload:
+                raise HTTPError(
+                    attempt.url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"This model does not support reasoning_effort"}}'),
+                )
+            return {"id": "ok", "choices": []}, 12.0
+
+        payload = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "xhigh"}
+        with patch.object(sse2json, "_request_json_once_with_timing", side_effect=fake_request):
+            data = sse2json._request_json_with_compat_retry("req-compat-1", attempt, payload)
+
+        self.assertEqual(data["id"], "ok")
+        self.assertEqual(len(seen_payloads), 3)
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "xhigh")
+        self.assertEqual(seen_payloads[1].get("reasoning_effort"), "high")
+        self.assertNotIn("reasoning_effort", seen_payloads[2])
+        self.assertNotIn("reasoning_effort", payload)
+
+
 if __name__ == "__main__":
     unittest.main()

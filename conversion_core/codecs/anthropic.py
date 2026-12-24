@@ -210,15 +210,21 @@ def _reasoning_to_anthropic(request: AgentRequest, report: ConversionReport) -> 
     if not request.reasoning:
         return None, ""
     if request.reasoning.get("type") in ("enabled", "adaptive", "disabled"):
-        return dict(request.reasoning), str(request.reasoning.get("effort") or "")
-    effort = str(request.reasoning.get("effort") or "medium").lower()
+        effort_val = str(request.reasoning.get("effort") or "").strip().lower()
+        thinking_out = {k: v for k, v in request.reasoning.items() if k != "effort"}
+        return thinking_out, effort_val
+    effort = str(request.reasoning.get("effort") or "medium").strip().lower()
+    if effort in ("off", "none", "disable"):
+        return None, ""
     budget = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384}.get(effort, 4096)
     max_tokens = int(request.max_output_tokens or 8192)
     if max_tokens <= 1024:
         report.add("reasoning", "safe_drop", detail="max_tokens is too small for Anthropic thinking")
         return None, ""
     budget = min(budget, max_tokens - 1)
-    return {"type": "enabled", "budget_tokens": budget}, effort
+    # Cross-format thinking uses budget_tokens directly; avoid unsolicited
+    # output_config.effort which non-Opus models and Anthropic gateways reject.
+    return {"type": "enabled", "budget_tokens": budget}, ""
 
 
 def _tool_to_anthropic(tool: AgentTool, wire_name: str) -> Dict[str, Any]:
@@ -420,6 +426,20 @@ def render_request(request: AgentRequest, *, resolve_model, context: ConversionC
     thinking, effort = _reasoning_to_anthropic(request, report)
     if thinking:
         payload["thinking"] = thinking
+        if thinking.get("type") in ("enabled", "adaptive"):
+            if payload.get("temperature") is not None and payload["temperature"] != 1:
+                payload.pop("temperature", None)
+                report.add("temperature", "safe_drop", detail="Anthropic thinking forbids non-1 temperature")
+            if "top_k" in payload:
+                payload.pop("top_k", None)
+                report.add("top_k", "safe_drop", detail="Anthropic thinking forbids top_k")
+            if payload.get("top_p") is not None:
+                try:
+                    if float(payload["top_p"]) < 0.95:
+                        payload.pop("top_p", None)
+                        report.add("top_p", "safe_drop", detail="Anthropic thinking requires top_p >= 0.95")
+                except (TypeError, ValueError):
+                    pass
     output_config: Dict[str, Any] = {}
     if effort:
         output_config["effort"] = effort

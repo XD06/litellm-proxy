@@ -32624,6 +32624,23 @@ button.key-card-group:focus-visible { outline: 2px solid var(--accent); outline-
   border-color: #18181b;
   background: #18181b;
 }
+.provider-model-row.is-key-disabled,
+.provider-model-chip.is-key-disabled {
+  opacity: 0.62;
+}
+.provider-model-key-off-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #e4e4e7;
+  background: #f4f4f5;
+  color: #71717a;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  white-space: nowrap;
+}
 .provider-model-group-count span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .provider-model-row-main .provider-model-group-count { margin-top: 3px; }
 .model-chip-toggle .provider-model-group-count { gap: 3px; padding: 0 5px; line-height: 14px; }

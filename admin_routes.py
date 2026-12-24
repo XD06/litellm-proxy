@@ -1295,6 +1295,7 @@ class AdminRoutesMixin:
                 enabled = parts[2] == "enable"
                 if not ROUTER.set_provider_enabled(provider, enabled):
                     return self._resp_json({"error": {"message": f"unknown provider: {provider}"}}, 404)
+                model_registry.bump_models_version()
                 _save_router_state()
                 self._audit_admin_event("provider_enabled" if enabled else "provider_disabled", target=provider)
                 return self._resp_json(
@@ -1348,6 +1349,7 @@ class AdminRoutesMixin:
                             {"error": {"message": f"unknown key: {provider}/{key_index}"}},
                             404,
                         )
+                    model_registry.bump_models_version()
                     _save_router_state()
                     self._audit_admin_event(
                         "key_enabled" if enabled else "key_disabled",

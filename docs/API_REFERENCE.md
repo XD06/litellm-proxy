@@ -30,7 +30,7 @@
 ### 1.4 模型列表
 * **方法**: `GET`
 * **路径**: `/v1/models`
-* **说明**: 获取当前所有可用模型的联合快照（Union Snapshot）。支持返回已去重、已重命名的 Canonical Model 列表。
+* **说明**: 获取当前所有可用模型的联合快照（Union Snapshot）。支持返回已去重、已重命名的 Canonical Model 列表；运行态禁用供应商或单个 API Key 时，失去启用 Key 支持的模型与分组别名会实时从列表隐藏，重新启用后立即恢复。
 * **客户端密钥可见性**: 若请求使用带模型白名单的客户端虚拟密钥（`models` ≠ `*`），本端点只返回白名单内的模型 id（`data` 被过滤，`first_id` / `last_id` 同步刷新），不泄漏完整目录；白名单为 `*` / 留空、管理员密钥直连、未签发密钥的开放模式仍返回完整列表。判定与请求时的 `model_not_allowed` 403 共用同一套 `client_key_store.model_allowed` 规则；`provider:model` 条目按 `model` 部分精确匹配，因此目录也只显示该条目的模型 id（条目本身不带供应商前缀，也不做通配）。`/anthropic/v1/models`、`/openai/v1/models` 同样遵循。
 
 ---

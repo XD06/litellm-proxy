@@ -345,3 +345,198 @@ def alternate_output_token_payload(
     value = retry.pop(old_field)
     retry[new_field] = value
     return retry
+
+
+_REASONING_ERROR_KEYWORDS = (
+    "reasoning_effort",
+    "reasoning.effort",
+    "reasoning",
+    "thinking",
+    "budget_tokens",
+    "thinking_budget",
+    "thinkingbudget",
+    "thinking_level",
+    "thinkinglevel",
+    "thinking_config",
+    "thinkingconfig",
+    "enable_thinking",
+    "output_config",
+)
+_REASONING_REJECTION_MARKERS = (
+    "unsupported",
+    "not supported",
+    "does not support",
+    "doesn't support",
+    "unknown",
+    "unrecognized",
+    "invalid",
+    "not allowed",
+    "not permitted",
+    "forbidden",
+    "extra_forbidden",
+    "additional properties",
+    "unexpected",
+    "cannot be used",
+    "must be",
+    "should be",
+    "not enabled",
+    "expected",
+    "incompatible",
+    "conflict",
+    "may only be",
+    "only be set",
+    "when thinking is enabled",
+)
+_ENUM_ERROR_MARKERS = (
+    "invalid",
+    "expected",
+    "must be",
+    "should be",
+    "one of",
+    "allowed values",
+    "enum",
+    "valid values",
+)
+_EFFORT_DOWNGRADE = {
+    "xhigh": "high",
+    "minimal": "low",
+}
+
+
+def _has_reasoning_fields(payload: Dict[str, Any], upstream_format: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if upstream_format == "chat_completions":
+        return any(k in payload for k in ("reasoning_effort", "reasoning", "enable_thinking", "thinking"))
+    if upstream_format == "responses":
+        return "reasoning" in payload
+    if upstream_format == "anthropic_messages":
+        if "thinking" in payload:
+            return True
+        oc = payload.get("output_config")
+        return isinstance(oc, dict) and "effort" in oc
+    if upstream_format == "google_generate":
+        gen = payload.get("generationConfig")
+        return isinstance(gen, dict) and "thinkingConfig" in gen
+    return False
+
+
+def alternate_reasoning_payload(
+    payload: Dict[str, Any],
+    *,
+    upstream_format: str,
+    status: int,
+    error_body: str,
+) -> Optional[tuple[Dict[str, Any], str]]:
+    """Degrade or strip reasoning/thinking parameters once when a 400/422 rejects them.
+
+    Returns ``(retry_payload, reason)`` or ``None`` when the error is unrelated.
+    Order of recovery:
+    1. Anthropic sampling conflict (`temperature` / `top_p` / `top_k` with `thinking`).
+    2. Anthropic `output_config.effort` rejection while keeping `thinking`.
+    3. Effort enum downgrade (`xhigh` -> `high`, `minimal` -> `low`) on enum validation errors.
+    4. Strip reasoning/thinking fields cleanly when unsupported by the model or gateway.
+    """
+    if int(status or 0) not in (400, 422) or not _has_reasoning_fields(payload, upstream_format):
+        return None
+    text = str(error_body or "").lower()
+    if not any(kw in text for kw in _REASONING_ERROR_KEYWORDS):
+        return None
+    if not any(marker in text for marker in _REASONING_REJECTION_MARKERS):
+        return None
+
+    # 1. Anthropic thinking + sampling parameter conflict: keep thinking, drop conflicting sampling knobs.
+    if upstream_format == "anthropic_messages" and "thinking" in payload:
+        if any(tok in text for tok in ("temperature", "top_p", "top_k")):
+            retry = dict(payload)
+            changed = False
+            if "temperature" in retry and retry["temperature"] != 1:
+                retry.pop("temperature", None)
+                changed = True
+            if "top_k" in retry:
+                retry.pop("top_k", None)
+                changed = True
+            if "top_p" in retry:
+                retry.pop("top_p", None)
+                changed = True
+            if changed:
+                return retry, "thinking_sampling_strip_retry"
+
+    # 2. Anthropic output_config.effort rejected while thinking itself may work.
+    if upstream_format == "anthropic_messages":
+        oc = payload.get("output_config")
+        if isinstance(oc, dict) and "effort" in oc and ("output_config" in text or "effort" in text):
+            retry = dict(payload)
+            new_oc = {k: v for k, v in oc.items() if k != "effort"}
+            if new_oc:
+                retry["output_config"] = new_oc
+            else:
+                retry.pop("output_config", None)
+            return retry, "output_config_strip_retry"
+
+    # 3. Effort enum downgrade before stripping completely (only when error looks like invalid value).
+    is_field_unsupported = any(
+        m in text for m in ("unknown", "unrecognized", "extra_forbidden", "additional properties", "does not support", "doesn't support")
+    )
+    if not is_field_unsupported and any(m in text for m in _ENUM_ERROR_MARKERS):
+        if upstream_format == "chat_completions" and isinstance(payload.get("reasoning_effort"), str):
+            cur = payload["reasoning_effort"].strip().lower()
+            downgraded = _EFFORT_DOWNGRADE.get(cur)
+            if downgraded:
+                retry = dict(payload)
+                retry["reasoning_effort"] = downgraded
+                return retry, "reasoning_effort_downgrade_retry"
+        elif upstream_format == "responses" and isinstance(payload.get("reasoning"), dict):
+            cur = str(payload["reasoning"].get("effort") or "").strip().lower()
+            downgraded = _EFFORT_DOWNGRADE.get(cur)
+            if downgraded:
+                retry = dict(payload)
+                retry["reasoning"] = {**payload["reasoning"], "effort": downgraded}
+                return retry, "reasoning_effort_downgrade_retry"
+        elif upstream_format == "google_generate":
+            gen = payload.get("generationConfig")
+            tc = gen.get("thinkingConfig") if isinstance(gen, dict) else None
+            if isinstance(tc, dict) and isinstance(tc.get("thinkingLevel"), str):
+                cur = tc["thinkingLevel"].strip().lower()
+                downgraded = _EFFORT_DOWNGRADE.get(cur)
+                if downgraded:
+                    retry = dict(payload)
+                    retry["generationConfig"] = {**gen, "thinkingConfig": {**tc, "thinkingLevel": downgraded}}
+                    return retry, "reasoning_effort_downgrade_retry"
+
+    # 4. Strip reasoning/thinking fields completely so non-thinking models/gateways succeed.
+    retry = dict(payload)
+    changed = False
+    if upstream_format == "chat_completions":
+        for key in ("reasoning_effort", "reasoning", "enable_thinking", "thinking"):
+            if key in retry:
+                retry.pop(key, None)
+                changed = True
+    elif upstream_format == "responses":
+        if "reasoning" in retry:
+            retry.pop("reasoning", None)
+            changed = True
+    elif upstream_format == "anthropic_messages":
+        if "thinking" in retry:
+            retry.pop("thinking", None)
+            changed = True
+        oc = retry.get("output_config")
+        if isinstance(oc, dict) and "effort" in oc:
+            new_oc = {k: v for k, v in oc.items() if k != "effort"}
+            if new_oc:
+                retry["output_config"] = new_oc
+            else:
+                retry.pop("output_config", None)
+            changed = True
+    elif upstream_format == "google_generate":
+        gen = retry.get("generationConfig")
+        if isinstance(gen, dict) and "thinkingConfig" in gen:
+            new_gen = {k: v for k, v in gen.items() if k != "thinkingConfig"}
+            if new_gen:
+                retry["generationConfig"] = new_gen
+            else:
+                retry.pop("generationConfig", None)
+            changed = True
+    if changed:
+        return retry, "reasoning_field_strip_retry"
+    return None

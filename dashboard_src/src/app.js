@@ -6250,9 +6250,17 @@ import {
       (visibleItems || []).map((item) => String(item.label || item.sourceModel || "").trim().toLowerCase()),
     );
     const keyGroups = view.config?.key_groups || [];
-    const catalogs = keyGroups.length ? view.capability?.keys || [] : [];
+    const disabledKeyIds = new Set(
+      (view.keys || [])
+        .filter((k) => k && k.runtime_enabled === false && k.key_id)
+        .map((k) => String(k.key_id)),
+    );
+    const providerRuntimeOff = view.runtime?.runtime_enabled === false || view.config?.enabled === false;
+    const allKeysDisabled = (view.keyStats?.total || 0) > 0 && (view.keyStats?.runtimeEnabled || 0) === 0;
+    const rawCatalogs = Array.isArray(view.capability?.keys) ? view.capability.keys : [];
     const byKey = new Map();
-    catalogs.forEach((k) => {
+    const enabledByKey = new Map();
+    rawCatalogs.forEach((k) => {
       if (!k || !k.key_id) return;
       if (k.status && k.status !== "ok" && k.status !== "stale") return;
       const set = new Set();
@@ -6263,8 +6271,32 @@ import {
           set.add(s.toLowerCase());
         }
       });
-      byKey.set(k.key_id, set);
+      const kid = String(k.key_id);
+      byKey.set(kid, set);
+      if (!disabledKeyIds.has(kid)) enabledByKey.set(kid, set);
     });
+    const hasPartialKeyDisable = !providerRuntimeOff && !allKeysDisabled && disabledKeyIds.size > 0;
+    const enabledKeyModelCheck = (item) => {
+      if (!hasPartialKeyDisable || !byKey.size) return true;
+      const candidates = [item.label, item.raw].map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
+      if (!candidates.length) return true;
+      const enabledKeys = (view.keys || []).filter((k) => k && k.runtime_enabled !== false);
+      return enabledKeys.some((k) => {
+        const kid = String(k.key_id || "");
+        const set = enabledByKey.get(kid);
+        if (!set) return true;
+        return candidates.some((c) => set.has(c));
+      });
+    };
+    const effectiveProviderConfig = hasPartialKeyDisable && keyGroups.length
+      ? {
+          ...view.config,
+          key_groups: keyGroups.map((g) => ({
+            ...g,
+            key_ids: (g.key_ids || []).filter((kid) => !disabledKeyIds.has(String(kid))),
+          })),
+        }
+      : view.config;
     let reservedNames = null;
     if (keyGroups.some((g) => String(g?.alias_prefix || "").trim() || String(g?.alias_suffix || "").trim())) {
       reservedNames = new Set();
@@ -6284,7 +6316,7 @@ import {
       });
     }
     const groupFilter = String(state.providerModelFilters?.group || "");
-    const groupSummaryCtx = keyGroups.length ? prepareModelGroupContext(view.config, reservedNames) : null;
+    const groupSummaryCtx = keyGroups.length ? prepareModelGroupContext(effectiveProviderConfig, reservedNames) : null;
     const items = [];
     for (const row of plan) {
       const item = providerCatalogRowItem(view, row);
@@ -6294,8 +6326,24 @@ import {
         if (!row.variant && !row.static) continue;
         if (!filteredProviderModelItems([item]).length) continue;
       }
+      if (providerRuntimeOff) {
+        item.keyDisabled = true;
+        item.keyDisabledReason = "provider";
+      } else if (allKeysDisabled || !enabledKeyModelCheck(item)) {
+        item.keyDisabled = true;
+        item.keyDisabledReason = "key";
+      } else {
+        item.keyDisabled = false;
+      }
       if (keyGroups.length) {
-        const summary = computeModelGroupSummary(view.config, item, byKey, catalogs.length, reservedNames, groupSummaryCtx);
+        const summary = computeModelGroupSummary(
+          effectiveProviderConfig,
+          item,
+          hasPartialKeyDisable ? enabledByKey : byKey,
+          hasPartialKeyDisable ? enabledByKey.size : rawCatalogs.length,
+          reservedNames,
+          groupSummaryCtx,
+        );
         item.groupNames = summary.supportingGroups.map((g) => g.name);
         item.groupSummary = summary;
         if (groupFilter && !summary.groupRows.some((g) => g.id === groupFilter && g.supported)) continue;
@@ -6488,7 +6536,12 @@ import {
     const sparkStats = providerSparklineStats(view.activity);
     const stripStats = providerSparklineStats(view.activity, PROVIDER_SPARK_SLOTS);
     const isDisabled = view.runtimeState.id === "disabled";
-    const modelText = view.capability.status === "pending" ? "…" : fmtInt(modelCount);
+    const noActiveKeys = (view.keyStats?.total || 0) > 0 && (view.keyStats?.runtimeEnabled || 0) === 0;
+    const modelText = view.capability.status === "pending"
+      ? "…"
+      : (isDisabled || noActiveKeys) && modelCount > 0
+      ? `0/${fmtInt(modelCount)}`
+      : fmtInt(modelCount);
     return `
       <article class="provider-kpi-card ${view.runtimeState.tone}${isDisabled ? " is-disabled" : ""}" data-provider-card="${escapeHtml(view.name)}" data-provider-open="${escapeHtml(view.name)}" tabindex="0" role="button" aria-label="${escapeHtml(t("prov.open_details", { name: view.name }))}">
         <div class="provider-kpi-head">
@@ -8335,12 +8388,13 @@ import {
     const listLimit = largeCatalog ? PROVIDER_MODEL_LIST_LIMIT : allItems.length;
     const listItems = allItems.slice(0, listLimit);
     const disabledCount = modelItems.filter((item) => item.disabled).length;
+    const keyDisabledCount = allItems.filter((item) => !item.disabled && item.keyDisabled).length;
     const modelFilters = state.providerModelFilters || {};
     const draftCount = providerModelDraftCount(view.name);
     // Same value-tint rules as the overview/keys KPI rows so all three tabs read alike.
     const statusTone = capability.status === "ok" ? "ok" : capability.status === "error" ? "bad" : capability.status === "pending" || capability.status === "stale" ? "warn" : "neutral";
-    const usableModels = modelItems.length - disabledCount;
-    const usableTone = usableModels === 0 ? "bad" : disabledCount > 0 ? "warn" : "ok";
+    const usableModels = Math.max(0, modelItems.length - disabledCount - keyDisabledCount);
+    const usableTone = usableModels === 0 ? "bad" : (disabledCount > 0 || keyDisabledCount > 0) ? "warn" : "ok";
     const disabledTone = disabledCount > 0 ? "warn" : "neutral";
     const draftTone = draftCount > 0 ? "warn" : "neutral";
     const discOpen = (id) => (state.providerModelsDisclosuresOpen?.has(id) ? " open" : "");
@@ -8435,12 +8489,15 @@ import {
           ` : `
           <div class="model-chip-list provider-drawer-models" role="list" ${largeCatalog ? `aria-label="${escapeHtml(t("prov.models.visible_count", { count: fmtInt(allItems.length) }))}"` : ""}>
             ${allItems.length ? allItems.slice(0, 100).map((item) => {
-              const chipTone = item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : item.manual ? "route-info" : "ok";
-              const chipIcon = item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : item.manual ? "arrow-right-left" : "check-circle";
+              const chipTone = item.keyDisabled ? "off" : item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : item.manual ? "route-info" : "ok";
+              const chipIcon = item.keyDisabled ? "power-off" : item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : item.manual ? "arrow-right-left" : "check-circle";
               const rawRename = !item.variant && item.raw && item.raw !== item.label;
-              const hasMeta = Boolean(item.groupNames?.length || item.groupSummary?.partialDisabled || item.groupSummary?.aliasCount || rawRename);
+              const hasMeta = Boolean(item.keyDisabled || item.groupNames?.length || item.groupSummary?.partialDisabled || item.groupSummary?.aliasCount || rawRename);
+              const keyOffBadge = item.keyDisabled
+                ? `<small class="provider-model-key-off-badge" title="${escapeHtml(t(item.keyDisabledReason === "provider" ? "prov.models.provider_disabled_tip" : "prov.models.key_disabled_tip"))}">${escapeHtml(t(item.keyDisabledReason === "provider" ? "prov.models.provider_disabled_badge" : "prov.models.key_disabled_badge"))}</small>`
+                : "";
               return `
-              <span class="model-map-chip provider-model-chip ${item.disabled ? "is-disabled" : ""} ${item.pending ? "is-pending" : ""} ${item.manual ? "is-manual-map" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
+              <span class="model-map-chip provider-model-chip ${item.disabled ? "is-disabled" : ""} ${item.keyDisabled ? "is-key-disabled" : ""} ${item.pending ? "is-pending" : ""} ${item.manual ? "is-manual-map" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
                 <button class="model-chip-toggle" type="button"
                   data-provider-model-disable-provider="${escapeHtml(view.name)}"
                   data-provider-model-disable-model="${escapeHtml(item.sourceModel)}"
@@ -8452,6 +8509,7 @@ import {
                     <b>${escapeHtml(item.label)}</b>
                   </span>
                   ${hasMeta ? `<span class="model-chip-meta">
+                    ${keyOffBadge}
                     ${item.groupNames?.length ? `<small class="provider-model-group-count" title="${escapeHtml(item.groupNames.join(" · "))}">${iconSvg("layers")}<span>${escapeHtml(t("prov.models.group_count", { count: fmtInt(item.groupNames.length) }))}</span></small>` : ""}
                     ${item.groupSummary?.partialDisabled ? `<small class="provider-model-group-state is-partial" title="${escapeHtml(t("group.partial_enabled_tip", { on: fmtInt(item.groupSummary.enabledGroups.length), total: fmtInt(item.groupSummary.supportingGroups.length) }))}">${escapeHtml(t("group.partial_enabled", { on: fmtInt(item.groupSummary.enabledGroups.length), total: fmtInt(item.groupSummary.supportingGroups.length) }))}</small>` : ""}
                     ${item.groupSummary?.aliasCount ? `<small class="provider-model-alias-badge" title="${escapeHtml(t("group.exposed_names_tip", { names: item.groupSummary.exposedNames.map((n) => n.id).join(", ") }))}">+${fmtInt(item.groupSummary.aliasCount)} ${escapeHtml(t("group.alias_short"))}</small>` : ""}
@@ -8658,8 +8716,8 @@ import {
     }
     if (item.static) subParts.push(t("prov.models.static"));
     return `
-      <article class="provider-model-row ${item.disabled ? "is-off" : ""} ${item.pending ? "is-pending" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
-        <span class="provider-model-state-icon state-icon-badge tone-${item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : "ok"}" aria-hidden="true">${iconSvg(item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : "boxes")}</span>
+      <article class="provider-model-row ${item.disabled ? "is-off" : ""} ${item.keyDisabled ? "is-key-disabled" : ""} ${item.pending ? "is-pending" : ""} ${item.static ? "is-static" : ""} ${item.variant ? "is-variant" : ""}" role="listitem">
+        <span class="provider-model-state-icon state-icon-badge tone-${item.keyDisabled ? "off" : item.variant ? "variant" : item.static ? "static" : item.disabled ? "off" : "ok"}" aria-hidden="true">${iconSvg(item.keyDisabled ? "power-off" : item.variant ? "layers" : item.static ? "shield" : item.disabled ? "eye-off" : "boxes")}</span>
         <div class="provider-model-row-main">
           <b class="mono">${escapeHtml(item.label)}</b>
           ${subParts.length ? `<small>${escapeHtml(subParts.join(" · "))}</small>` : ""}
@@ -8669,9 +8727,11 @@ import {
         </div>
         ${item.pending
           ? badge(t("prov.models.pending_short"), "warn")
-          : item.variant
-            ? badge(t("prov.models.variant_count_short", { count: fmtInt(item.variantCount) }), "variant")
-            : badge(item.disabled ? t("prov.models.disabled") : item.static ? t("prov.models.static") : t("prov.models.enabled"), item.disabled ? "off" : item.static ? "static" : "ok")}
+          : item.keyDisabled
+            ? `<span class="badge off" title="${escapeHtml(t(item.keyDisabledReason === "provider" ? "prov.models.provider_disabled_tip" : "prov.models.key_disabled_tip"))}">${escapeHtml(t(item.keyDisabledReason === "provider" ? "prov.models.provider_disabled_badge" : "prov.models.key_disabled_badge"))}</span>`
+            : item.variant
+              ? badge(t("prov.models.variant_count_short", { count: fmtInt(item.variantCount) }), "variant")
+              : badge(item.disabled ? t("prov.models.disabled") : item.static ? t("prov.models.static") : t("prov.models.enabled"), item.disabled ? "off" : item.static ? "static" : "ok")}
         <div class="provider-model-row-ops">
           <button class="button secondary icon-action model-row-op" type="button"
             data-provider-model-map-edit-provider="${escapeHtml(provider)}"

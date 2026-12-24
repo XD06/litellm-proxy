@@ -42,6 +42,7 @@ from probe_coordinator import ProbeCoordinator
 from parameter_compatibility import (
     ParameterCompatibilityError,
     alternate_output_token_payload,
+    alternate_reasoning_payload,
     extract_output_token_limit,
     extract_stop_sequences,
     format_compatibility_plan,
@@ -4704,6 +4705,43 @@ def _retry_remaining_budget(remaining_timeout_s, started_monotonic: float):
         return remaining_timeout_s
 
 
+def _retry_reasoning_compat(request_id, attempt, payload, status, error_body, headers, invoke):
+    """Attempt up to 2 progressive same-key retries when upstream rejects thinking/reasoning fields."""
+    cur_payload = payload
+    cur_status, cur_body, cur_headers = status, error_body, headers
+    for _step in range(2):
+        alt = alternate_reasoning_payload(
+            cur_payload,
+            upstream_format=attempt.upstream_format,
+            status=cur_status,
+            error_body=cur_body,
+        )
+        if alt is None:
+            return None, cur_status, cur_body, cur_headers
+        retry_payload, reason = alt
+        _record_failed_attempt(
+            request_id,
+            attempt,
+            error_type="provider_compat",
+            http_status=int(cur_status) if cur_status else None,
+            reason=reason,
+            diagnostics=_upstream_error_diagnostics("provider_compat_retry", cur_body),
+        )
+        print(
+            f"[proxy] {reason} req={request_id} {_h(attempt.provider)} fmt={attempt.upstream_format}",
+            flush=True,
+        )
+        try:
+            result = invoke(retry_payload)
+            payload.clear()
+            payload.update(retry_payload)
+            return result, cur_status, cur_body, cur_headers
+        except HTTPError as retry_err:
+            cur_payload = retry_payload
+            cur_status, cur_body, cur_headers = _http_error_details(retry_err)
+    return None, cur_status, cur_body, cur_headers
+
+
 def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=None, remaining_timeout_s=None):
     same_key_retries = _same_key_retries_for_transient_errors()
     attempt_payload = payload
@@ -4742,6 +4780,24 @@ def _request_json_with_compat_retry(request_id, attempt, payload, *, proxy_url=N
             )
             payload.clear()
             payload.update(token_retry_payload)
+            _current_rt().observability.record_first_byte(request_id, first_byte_ms)
+            return data
+        reasoning_res, status, error_body, headers = _retry_reasoning_compat(
+            request_id,
+            attempt,
+            attempt_payload,
+            status,
+            error_body,
+            headers,
+            lambda rp: _request_json_once_with_timing(
+                attempt,
+                rp,
+                proxy_url=proxy_url,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
+            ),
+        )
+        if reasoning_res is not None:
+            data, first_byte_ms = reasoning_res
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return data
         if (
@@ -4846,6 +4902,24 @@ def _request_raw_with_compat_retry(request_id, attempt, payload, *, proxy_url=No
             )
             payload.clear()
             payload.update(token_retry_payload)
+            _current_rt().observability.record_first_byte(request_id, first_byte_ms)
+            return raw
+        reasoning_res, status, error_body, headers = _retry_reasoning_compat(
+            request_id,
+            attempt,
+            attempt_payload,
+            status,
+            error_body,
+            headers,
+            lambda rp: _request_raw_once_with_timing(
+                attempt,
+                rp,
+                proxy_url=proxy_url,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
+            ),
+        )
+        if reasoning_res is not None:
+            raw, first_byte_ms = reasoning_res
             _current_rt().observability.record_first_byte(request_id, first_byte_ms)
             return raw
         if (
@@ -5115,6 +5189,13 @@ def _apply_reasoning_effort_override(payload, upstream_format: str, canonical_mo
         client_value = f"budget:{int(thinking['budget_tokens'])}" if isinstance(thinking, dict) and thinking.get("budget_tokens") else ""
         if value == "off":
             payload.pop("thinking", None)
+            oc = payload.get("output_config")
+            if isinstance(oc, dict) and "effort" in oc:
+                oc = {k: v for k, v in oc.items() if k != "effort"}
+                if oc:
+                    payload["output_config"] = oc
+                else:
+                    payload.pop("output_config", None)
         else:
             budget = int(_ANTHROPIC_EFFORT_BUDGETS.get(value, _ANTHROPIC_EFFORT_BUDGETS["medium"]))
             max_tokens = 0
@@ -5131,6 +5212,9 @@ def _apply_reasoning_effort_override(payload, upstream_format: str, canonical_mo
                     payload.pop("thinking", None)
                     return {"field": "reasoning_effort", "action": "drop", "from": client_value, "to": "off", "reason": "max_tokens_too_small"}
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if payload.get("temperature") is not None and payload["temperature"] != 1:
+                payload.pop("temperature", None)
+            payload.pop("top_k", None)
     elif upstream_format == GOOGLE:
         override = thinking_override_for_effort(value, canonical_model)
         if not override:
@@ -5301,6 +5385,24 @@ def _open_stream_with_compat_retry(
             payload.clear()
             payload.update(token_retry_payload)
             return stream
+        reasoning_stream, status, error_body, headers = _retry_reasoning_compat(
+            request_id,
+            attempt,
+            attempt_payload,
+            status,
+            error_body,
+            headers,
+            lambda rp: _current_rt().upstream_client.open_stream(
+                attempt.url,
+                attempt.headers,
+                rp,
+                proxy_url=proxy_url,
+                remaining_timeout_s=_retry_remaining_budget(remaining_timeout_s, call_started),
+                first_byte_timeout_s=first_event_remaining(),
+            ),
+        )
+        if reasoning_stream is not None:
+            return reasoning_stream
         if (
             int(status) in (400, 404)
             and _has_forced_tool_choice(payload)

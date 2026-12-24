@@ -400,8 +400,11 @@ def render_request(request: AgentRequest, *, resolve_model, context: ConversionC
     payload.update(request.parameters)
     if request.reasoning:
         reasoning = dict(request.reasoning)
-        if reasoning.get("type") in ("enabled", "adaptive"):
-            effort = str(reasoning.get("effort") or "").lower()
+        effort_val = str(reasoning.get("effort") or "").strip().lower()
+        if reasoning.get("type") == "disabled" or effort_val in ("off", "none", "disable"):
+            reasoning = {}
+        elif reasoning.get("type") in ("enabled", "adaptive"):
+            effort = effort_val
             if not effort:
                 try:
                     budget = int(reasoning.get("budget_tokens") or 0)
@@ -409,8 +412,6 @@ def render_request(request: AgentRequest, *, resolve_model, context: ConversionC
                     budget = 0
                 effort = "low" if budget and budget <= 2048 else "high" if budget and budget > 8192 else "medium"
             reasoning = {"effort": effort}
-        elif reasoning.get("type") == "disabled":
-            reasoning = {}
         if reasoning:
             payload["reasoning"] = reasoning
     if request.structured_output:

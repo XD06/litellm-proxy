@@ -74,15 +74,84 @@ def models_version() -> int:
 
 
 def bump_models_version() -> None:
-    """Increment the model-capabilities version counter.
+    """Increment the model-capabilities version counter and mark union dirty.
 
-    Called from sse2json.py paths that modify provider_model_capabilities
-    outside of _store_provider_capabilities (which already bumps internally).
+    Called from sse2json.py / admin_routes.py paths that modify
+    provider_model_capabilities or runtime provider/key enabled states.
     """
-    global _models_version
+    global _models_version, _union_dirty
     with _cache_lock:
         _models_version += 1
+        _union_dirty = True
+        _cached_models_by_provider.clear()
         _alias_table_cache.clear()
+
+
+def _provider_runtime_enabled(router, provider: str) -> bool:
+    if router is None:
+        return True
+    fn = getattr(router, "is_provider_runtime_enabled", None)
+    if callable(fn):
+        try:
+            return bool(fn(provider))
+        except Exception:
+            return True
+    return True
+
+
+def _provider_enabled_key_indices(config: Dict[str, Any], router, provider: str) -> Optional[List[int]]:
+    """Return enabled key indices ONLY when at least one key is runtime-disabled.
+
+    Returns None on the fast path (no router, no keys, or all keys enabled)
+    so the common case incurs zero per-model filtering overhead.
+    """
+    if router is None:
+        return None
+    keys = ((config.get("providers") or {}).get(str(provider)) or {}).get("keys") or []
+    if not keys:
+        return None
+    fn = getattr(router, "runtime_enabled_key_indices", None)
+    if not callable(fn):
+        return None
+    try:
+        indices = fn(provider)
+    except Exception:
+        return None
+    if indices is None or len(indices) >= len(keys):
+        return None
+    return list(indices)
+
+
+def _any_enabled_key_supports_model(
+    config: Dict[str, Any],
+    provider: str,
+    enabled_indices: Optional[List[int]],
+    canonical_model: str = "",
+    raw_model: str = "",
+) -> bool:
+    if enabled_indices is None:
+        return True
+    if not enabled_indices:
+        return False
+    return any(
+        key_supports_provider_model(config, provider, idx, canonical_model, raw_model) is not False
+        for idx in enabled_indices
+    )
+
+
+def _router_runtime_disabled_sig(config: Dict[str, Any], router) -> Tuple[Any, ...]:
+    if router is None:
+        return ()
+    disabled_parts: List[Any] = []
+    for pname in (config.get("providers") or {}):
+        provider = str(pname)
+        if not _provider_runtime_enabled(router, provider):
+            disabled_parts.append((provider, False))
+            continue
+        indices = _provider_enabled_key_indices(config, router, provider)
+        if indices is not None:
+            disabled_parts.append((provider, tuple(indices)))
+    return tuple(disabled_parts)
 
 
 def union_model_ids() -> set:
@@ -797,6 +866,7 @@ def _configured_model_ids(
     provider: Optional[str] = None,
     *,
     alias_table: Optional[Dict[str, Any]] = None,
+    router=None,
 ) -> List[str]:
     models_cfg = config.get("models") or {}
     providers_cfg = config.get("providers") or {}
@@ -804,15 +874,25 @@ def _configured_model_ids(
     out: List[str] = []
 
     for pname in provider_names:
-        pcfg = providers_cfg.get(str(pname or "")) or {}
+        provider_name = str(pname or "")
+        pcfg = providers_cfg.get(provider_name) or {}
+        if not pcfg.get("enabled", True) or not _provider_runtime_enabled(router, provider_name):
+            continue
+        enabled_indices = _provider_enabled_key_indices(config, router, provider_name)
+        if enabled_indices is not None and not enabled_indices:
+            continue
         start = len(out)
-        for mid in provider_static_models(config, str(pname or "")):
-            if mid and not provider_model_disabled(config, str(pname or ""), mid):
+        for mid in provider_static_models(config, provider_name):
+            if (
+                mid
+                and not provider_model_disabled(config, provider_name, mid)
+                and _any_enabled_key_supports_model(config, provider_name, enabled_indices, mid, mid)
+            ):
                 out.append(mid)
 
-        manual_map = (models_cfg.get("provider_model_map") or {}).get(str(pname or "")) or {}
+        manual_map = (models_cfg.get("provider_model_map") or {}).get(provider_name) or {}
         if isinstance(manual_map, dict):
-            caps = (models_cfg.get("provider_model_capabilities") or {}).get(str(pname or "")) or {}
+            caps = (models_cfg.get("provider_model_capabilities") or {}).get(provider_name) or {}
             canonical_map = caps.get("canonical_map") if isinstance(caps, dict) else {}
             out.extend(
                 str(canonical)
@@ -820,40 +900,58 @@ def _configured_model_ids(
                 if str(canonical or "").strip()
                 and str(raw_model or "").strip()
                 and not provider_model_request_disabled(
-                    config, str(pname or ""), str(canonical), canonical_map
+                    config, provider_name, str(canonical), canonical_map
+                )
+                and _any_enabled_key_supports_model(
+                    config, provider_name, enabled_indices, str(canonical), str(raw_model)
                 )
             )
 
-        variants = (models_cfg.get("provider_model_variants") or {}).get(str(pname or "")) or {}
+        variants = (models_cfg.get("provider_model_variants") or {}).get(provider_name) or {}
         if isinstance(variants, dict):
-            out.extend(
-                str(mid)
-                for mid, entries in variants.items()
-                if str(mid or "").strip()
-                and isinstance(entries, list)
-                and any(
+            for mid, entries in variants.items():
+                mid_s = str(mid or "").strip()
+                if not mid_s or not isinstance(entries, list):
+                    continue
+                if provider_model_disabled(config, provider_name, mid_s):
+                    continue
+                raw_list = [
                     str(
                         entry.get("model") or entry.get("raw_model") or ""
                         if isinstance(entry, dict)
                         else entry or ""
                     ).strip()
                     for entry in entries
-                )
-                and not provider_model_disabled(config, str(pname or ""), str(mid))
-            )
+                ]
+                raw_list = [r for r in raw_list if r]
+                if not raw_list:
+                    continue
+                if enabled_indices is not None and not any(
+                    _any_enabled_key_supports_model(config, provider_name, enabled_indices, mid_s, r)
+                    for r in raw_list
+                ):
+                    continue
+                out.append(mid_s)
 
         if pcfg.get("hidden_defaults") or pcfg.get("hide_all_defaults") or pcfg.get("key_groups"):
             if alias_table is None:
-                alias_table = resolve_group_alias_table(config)
+                alias_table = resolve_group_alias_table(config, router=router)
             group_by_kid = _provider_key_groups_by_key_id(pcfg) if pcfg.get("key_groups") else None
             out[start:] = [
                 mid
                 for mid in out[start:]
-                if not default_hidden(config, pname, mid, alias_table=alias_table, group_by_kid=group_by_kid)
+                if not default_hidden(
+                    config,
+                    provider_name,
+                    mid,
+                    alias_table=alias_table,
+                    group_by_kid=group_by_kid,
+                    enabled_key_indices=enabled_indices,
+                )
             ]
 
     if alias_table is None:
-        alias_table = resolve_group_alias_table(config)
+        alias_table = resolve_group_alias_table(config, router=router)
     out.extend(alias_table["live_by_alias"].keys())
     routes = models_cfg.get("routes") or {}
     if isinstance(routes, dict):
@@ -882,7 +980,7 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
 
     caps = ((config.get("models") or {}).get("provider_model_capabilities") or {})
     providers_cfg = config.get("providers") or {}
-    alias_table = resolve_group_alias_table(config)
+    alias_table = resolve_group_alias_table(config, router=router)
 
     if models_source == "union":
         model_ids: List[str] = []
@@ -891,7 +989,10 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
             for provider, entry in list(caps.items()):
                 provider_name = str(provider)
                 pcfg = providers_cfg.get(provider_name) or {}
-                if not pcfg.get("enabled", True):
+                if not pcfg.get("enabled", True) or not _provider_runtime_enabled(router, provider_name):
+                    continue
+                enabled_indices = _provider_enabled_key_indices(config, router, provider_name)
+                if enabled_indices is not None and not enabled_indices:
                     continue
                 if not isinstance(entry, dict):
                     continue
@@ -913,10 +1014,11 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                 manual_all = models_cfg.get("provider_model_map") or {}
                 has_disabled = bool(disabled_all.get(provider_name)) if isinstance(disabled_all, dict) else False
                 has_manual = bool(manual_all.get(provider_name)) if isinstance(manual_all, dict) else False
+                has_key_filter = enabled_indices is not None
                 group_by_kid = _provider_key_groups_by_key_id(pcfg) if pcfg.get("key_groups") else None
                 manual_claims = _manual_raw_claims(config, provider_name) if has_manual else {}
                 if isinstance(canonical_map, dict) and canonical_map:
-                    if not needs_default_hidden and not has_disabled and not has_manual:
+                    if not needs_default_hidden and not has_disabled and not has_manual and not has_key_filter:
                         model_ids.extend(str(mid) for mid in canonical_map.keys() if str(mid or "").strip())
                     else:
                         model_ids.extend(
@@ -924,9 +1026,24 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                             for mid in canonical_map.keys()
                             if str(mid or "").strip()
                             and (
+                                not has_key_filter
+                                or _any_enabled_key_supports_model(
+                                    config,
+                                    provider_name,
+                                    enabled_indices,
+                                    str(mid),
+                                    str(canonical_map.get(mid) or mid),
+                                )
+                            )
+                            and (
                                 not needs_default_hidden
                                 or not default_hidden(
-                                    config, provider_name, mid, alias_table=alias_table, group_by_kid=group_by_kid
+                                    config,
+                                    provider_name,
+                                    mid,
+                                    alias_table=alias_table,
+                                    group_by_kid=group_by_kid,
+                                    enabled_key_indices=enabled_indices,
                                 )
                             )
                             and (
@@ -941,23 +1058,34 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                             )
                         )
                 else:
-                    if not needs_default_hidden and not has_disabled:
+                    if not needs_default_hidden and not has_disabled and not has_key_filter:
                         model_ids.extend(str(mid) for mid in (entry.get("models") or []) if str(mid or "").strip())
                     else:
                         model_ids.extend(
                             str(mid)
                             for mid in (entry.get("models") or [])
                             if str(mid or "").strip()
+                            and (
+                                not has_key_filter
+                                or _any_enabled_key_supports_model(
+                                    config, provider_name, enabled_indices, str(mid), str(mid)
+                                )
+                            )
                             and (not has_disabled or not provider_model_disabled(config, provider_name, str(mid)))
                             and (
                                 not needs_default_hidden
                                 or not default_hidden(
-                                    config, provider_name, mid, alias_table=alias_table, group_by_kid=group_by_kid
+                                    config,
+                                    provider_name,
+                                    mid,
+                                    alias_table=alias_table,
+                                    group_by_kid=group_by_kid,
+                                    enabled_key_indices=enabled_indices,
                                 )
                             )
                         )
 
-        configured_ids = _configured_model_ids(config, alias_table=alias_table)
+        configured_ids = _configured_model_ids(config, alias_table=alias_table, router=router)
         model_ids.extend(configured_ids)
         model_ids = _dedupe(model_ids)
         if not model_ids:
@@ -985,17 +1113,22 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
             provider = None
     if not provider:
         for pname, entry in (list(caps.items()) if isinstance(caps, dict) else []):
-            pcfg = providers_cfg.get(str(pname)) or {}
-            if not (pcfg.get("enabled", True) and isinstance(entry, dict)):
+            provider_name = str(pname)
+            pcfg = providers_cfg.get(provider_name) or {}
+            if not (pcfg.get("enabled", True) and _provider_runtime_enabled(router, provider_name) and isinstance(entry, dict)):
+                continue
+            enabled_indices = _provider_enabled_key_indices(config, router, provider_name)
+            if enabled_indices is not None and not enabled_indices:
                 continue
             status = entry.get("status")
             has_data = bool(entry.get("models") or entry.get("canonical_map"))
             if status == "ok" or status == "stale" or (status == "error" and has_data):
-                provider = str(pname)
+                provider = provider_name
                 break
 
     model_ids = []
-    if provider and isinstance(caps, dict):
+    enabled_indices = _provider_enabled_key_indices(config, router, provider) if provider else None
+    if provider and isinstance(caps, dict) and _provider_runtime_enabled(router, provider) and (enabled_indices is None or enabled_indices):
         entry = caps.get(provider) or {}
         _entry_status = entry.get("status") if isinstance(entry, dict) else ""
         _entry_has_data = isinstance(entry, dict) and bool(entry.get("models") or entry.get("canonical_map"))
@@ -1006,6 +1139,7 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                 str(mid)
                 for mid in (entry.get("models") or [])
                 if str(mid or "").strip()
+                and _any_enabled_key_supports_model(config, provider, enabled_indices, str(mid), str(mid))
                 and not provider_model_id_disabled(config, provider, str(mid), canonical_map)
                 and not provider_model_auto_hidden_by_manual_map(
                     config, provider, str(mid), canonical_map, manual_claims=manual_claims
@@ -1017,6 +1151,9 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
                     str(mid)
                     for mid in canonical_map.keys()
                     if str(mid or "").strip()
+                    and _any_enabled_key_supports_model(
+                        config, provider, enabled_indices, str(mid), str(canonical_map.get(mid) or mid)
+                    )
                     and canonical_model_visible(config, provider, str(mid), canonical_map, variant_map)
                     and not provider_model_auto_hidden_by_manual_map(
                         config, provider, str(mid), canonical_map, manual_claims=manual_claims
@@ -1030,9 +1167,16 @@ def rebuild_models_union_snapshot(config: Dict[str, Any], router=None) -> Dict[s
             model_ids = [
                 mid
                 for mid in model_ids
-                if not default_hidden(config, provider, mid, alias_table=alias_table, group_by_kid=group_by_kid)
+                if not default_hidden(
+                    config,
+                    provider,
+                    mid,
+                    alias_table=alias_table,
+                    group_by_kid=group_by_kid,
+                    enabled_key_indices=enabled_indices,
+                )
             ]
-    configured_ids = _configured_model_ids(config, provider, alias_table=alias_table)
+    configured_ids = _configured_model_ids(config, provider, alias_table=alias_table, router=router)
     model_ids.extend(configured_ids)
     model_ids = _dedupe(model_ids)
     if not model_ids:
@@ -1298,7 +1442,7 @@ def _global_non_alias_model_ids(config: Dict[str, Any]) -> set:
     return reserved
 
 
-def _alias_cache_sig(config: Dict[str, Any], *, has_batch_rules: bool = True) -> Tuple[Any, ...]:
+def _alias_cache_sig(config: Dict[str, Any], *, has_batch_rules: bool = True, router=None) -> Tuple[Any, ...]:
     models_cfg = config.get("models") or {}
     caps_all = models_cfg.get("provider_model_capabilities") or {}
     manual_all = models_cfg.get("provider_model_map") or {}
@@ -1360,12 +1504,13 @@ def _alias_cache_sig(config: Dict[str, Any], *, has_batch_rules: bool = True) ->
         _config_version,
         _models_version,
         has_batch_rules,
+        _router_runtime_disabled_sig(config, router),
         tuple(prov_sigs),
         tuple(disabled_sigs),
     )
 
 
-def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
+def resolve_group_alias_table(config: Dict[str, Any], *, router=None) -> Dict[str, Any]:
     providers_cfg = config.get("providers") or {}
     if not isinstance(providers_cfg, dict) or not providers_cfg:
         return _EMPTY_ALIAS_TABLE
@@ -1388,7 +1533,7 @@ def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
     if not has_any:
         return _EMPTY_ALIAS_TABLE
 
-    sig = _alias_cache_sig(config, has_batch_rules=has_batch_rules)
+    sig = _alias_cache_sig(config, has_batch_rules=has_batch_rules, router=router)
     with _cache_lock:
         cached = _alias_table_cache.get(sig)
         if cached is not None:
@@ -1416,7 +1561,9 @@ def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
         caps = (all_caps.get(provider) or {}) if isinstance(all_caps, dict) else {}
         canonical_map = caps.get("canonical_map") if isinstance(caps, dict) else {}
         keys = pcfg.get("keys") or []
-        enabled = bool(pcfg.get("enabled", True))
+        enabled = bool(pcfg.get("enabled", True)) and _provider_runtime_enabled(router, provider)
+        enabled_indices = _provider_enabled_key_indices(config, router, provider)
+        enabled_set = set(enabled_indices) if enabled_indices is not None else None
         for row in pcfg.get("group_aliases") or []:
             if not isinstance(row, dict):
                 continue
@@ -1439,7 +1586,8 @@ def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
                 and not provider_model_disabled(config, provider, alias)
                 and not group_model_disabled(group, alias, raw, canonical_map)
                 and any(
-                    key_fingerprint(key)[:10] in ids
+                    (enabled_set is None or i in enabled_set)
+                    and key_fingerprint(key)[:10] in ids
                     and key_supports_provider_model(config, provider, i, alias, raw) is not False
                     for i, key in enumerate(keys)
                 )
@@ -1452,9 +1600,13 @@ def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
     if has_batch_rules:
         reserved = _global_non_alias_model_ids(config) | set(by_alias.keys())
         for pname, pcfg in providers_cfg.items():
-            if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
-                continue
             provider = str(pname)
+            if not isinstance(pcfg, dict) or not pcfg.get("enabled", True) or not _provider_runtime_enabled(router, provider):
+                continue
+            enabled_indices = _provider_enabled_key_indices(config, router, provider)
+            if enabled_indices is not None and not enabled_indices:
+                continue
+            enabled_set = set(enabled_indices) if enabled_indices is not None else None
             groups = pcfg.get("key_groups") or []
             if not groups:
                 continue
@@ -1473,7 +1625,10 @@ def resolve_group_alias_table(config: Dict[str, Any]) -> Dict[str, Any]:
                 ids = frozenset(str(kid) for kid in (group.get("key_ids") or []) if str(kid or "").strip())
                 if not ids:
                     continue
-                g_key_indices = [i for i, key in enumerate(keys) if key_fingerprint(key)[:10] in ids]
+                g_key_indices = [
+                    i for i, key in enumerate(keys)
+                    if (enabled_set is None or i in enabled_set) and key_fingerprint(key)[:10] in ids
+                ]
                 if not g_key_indices:
                     continue
                 if aliasable is None:
@@ -1562,7 +1717,7 @@ def live_group_aliases(config):
         yield alias, provider
 
 
-def default_hidden(config, provider, name, *, alias_table=None, group_by_kid=None):
+def default_hidden(config, provider, name, *, alias_table=None, group_by_kid=None, enabled_key_indices=None):
     if not provider or not name:
         return False
     pcfg = (config.get("providers") or {}).get(provider) or {}
@@ -1597,8 +1752,11 @@ def default_hidden(config, provider, name, *, alias_table=None, group_by_kid=Non
         if group_by_kid is None:
             group_by_kid = _provider_key_groups_by_key_id(pcfg)
         live_raws = alias_table["live_group_raws"]
+        enabled_set = set(enabled_key_indices) if enabled_key_indices is not None else None
         any_default_server = False
         for idx, key in enumerate(keys):
+            if enabled_set is not None and idx not in enabled_set:
+                continue
             grp = group_by_kid.get(key_fingerprint(key)[:10])
             gid = grp.get("id") if grp else ""
             for cand_raw in raw_candidates:
@@ -1628,8 +1786,9 @@ def client_key_model_catalog(config: Dict[str, Any], router=None) -> Dict[str, A
         for item in (payload.get("data") or [])
         if isinstance(item, dict) and str(item.get("id") or "").strip()
     ]
+    alias_table = resolve_group_alias_table(config, router=router)
     aliases = {}
-    for alias, provider in live_group_aliases(config):
+    for alias, provider in alias_table["live_by_alias"].items():
         aliases.setdefault(provider, set()).add(alias)
     visible = set(all_ids)
     models_cfg = config.get("models") or {}
@@ -1640,24 +1799,61 @@ def client_key_model_catalog(config: Dict[str, Any], router=None) -> Dict[str, A
     providers: List[Dict[str, Any]] = []
     for name, pcfg in providers_cfg.items():
         pname = str(name)
+        runtime_on = bool((pcfg or {}).get("enabled", True)) and _provider_runtime_enabled(router, pname)
+        enabled_indices = _provider_enabled_key_indices(config, router, pname)
+        if enabled_indices is not None and not enabled_indices:
+            runtime_on = False
         ids: List[str] = []
-        entry = caps.get(pname) if isinstance(caps, dict) else None
-        if isinstance(entry, dict):
-            canonical_map = entry.get("canonical_map") or {}
-            ids.extend(str(mid) for mid in canonical_map.keys())
-            if not ids:
-                ids.extend(str(mid) for mid in (entry.get("models") or []))
-        manual = manual_maps.get(pname) if isinstance(manual_maps, dict) else {}
-        if isinstance(manual, dict):
-            ids.extend(str(mid) for mid in manual.keys())
-        variants = variant_maps.get(pname) if isinstance(variant_maps, dict) else {}
-        if isinstance(variants, dict):
-            ids.extend(str(mid) for mid in variants.keys())
-        ids.extend(provider_static_models(config, pname))
+        if runtime_on:
+            entry = caps.get(pname) if isinstance(caps, dict) else None
+            canonical_map = (entry.get("canonical_map") or {}) if isinstance(entry, dict) else {}
+            if isinstance(entry, dict):
+                ids.extend(
+                    str(mid)
+                    for mid in canonical_map.keys()
+                    if _any_enabled_key_supports_model(
+                        config, pname, enabled_indices, str(mid), str(canonical_map.get(mid) or mid)
+                    )
+                )
+                if not ids:
+                    ids.extend(
+                        str(mid)
+                        for mid in (entry.get("models") or [])
+                        if _any_enabled_key_supports_model(config, pname, enabled_indices, str(mid), str(mid))
+                    )
+            manual = manual_maps.get(pname) if isinstance(manual_maps, dict) else {}
+            if isinstance(manual, dict):
+                ids.extend(
+                    str(mid)
+                    for mid, raw in manual.items()
+                    if _any_enabled_key_supports_model(config, pname, enabled_indices, str(mid), str(raw or mid))
+                )
+            variants = variant_maps.get(pname) if isinstance(variant_maps, dict) else {}
+            if isinstance(variants, dict):
+                ids.extend(str(mid) for mid in variants.keys())
+            ids.extend(
+                mid
+                for mid in provider_static_models(config, pname)
+                if _any_enabled_key_supports_model(config, pname, enabled_indices, mid, mid)
+            )
         providers.append({
             "name": pname,
-            "enabled": bool((pcfg or {}).get("enabled", True)),
-            "models": [mid for mid in _dedupe(ids) if mid in visible and not default_hidden(config, pname, mid)] + sorted(aliases.get(pname, ())),
+            "enabled": runtime_on,
+            "models": (
+                [
+                    mid
+                    for mid in _dedupe(ids)
+                    if mid in visible
+                    and not default_hidden(
+                        config,
+                        pname,
+                        mid,
+                        alias_table=alias_table,
+                        enabled_key_indices=enabled_indices,
+                    )
+                ]
+                + sorted(aliases.get(pname, ()))
+            ) if runtime_on else [],
         })
     return {"providers": providers, "models": all_ids}
 
