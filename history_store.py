@@ -416,6 +416,7 @@ class RequestHistoryStore:
             CREATE INDEX IF NOT EXISTS idx_requests_finished_at ON requests(finished_at DESC);
             CREATE INDEX IF NOT EXISTS idx_requests_finished_id ON requests(finished_at DESC, request_id DESC);
             CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+            CREATE INDEX IF NOT EXISTS idx_requests_status_finished ON requests(status, finished_at DESC, request_id DESC);
             CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model);
             CREATE INDEX IF NOT EXISTS idx_attempts_provider ON attempts(provider);
             CREATE INDEX IF NOT EXISTS idx_attempts_provider_request ON attempts(provider, request_id);
@@ -517,6 +518,12 @@ class RequestHistoryStore:
             "CREATE INDEX IF NOT EXISTS idx_requests_finished_id "
             "ON requests(finished_at DESC, request_id DESC)"
         )
+        request_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(requests)").fetchall()}
+        if "status" in request_cols:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_status_finished "
+                "ON requests(status, finished_at DESC, request_id DESC)"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_attempts_provider_request "
             "ON attempts(provider, request_id)"

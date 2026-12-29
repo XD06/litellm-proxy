@@ -429,6 +429,7 @@ def _default_config() -> Dict[str, Any]:
                 "rate_limit": 30,
                 "server_error": 10,
                 "network_error": 10,
+                "first_event_timeout": 60,
                 "key_invalid": 3600,
                 "quota_or_balance": 3600,
             },
@@ -443,6 +444,12 @@ def _default_config() -> Dict[str, Any]:
                 "network_error": {
                     "cooldown_scope": "key",
                     "cooldown_s": 10,
+                    "provider_cooldown_s": 0,
+                    "disables_key": False,
+                },
+                "first_event_timeout": {
+                    "cooldown_scope": "key",
+                    "cooldown_s": 60,
                     "provider_cooldown_s": 0,
                     "disables_key": False,
                 },

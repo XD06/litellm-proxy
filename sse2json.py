@@ -3621,16 +3621,23 @@ def _adaptive_first_event_budget(
             compatibility_profile or "plain",
             min_samples=20,
         )
+        sample_count = int(stats.get("count") or 0)
+        p95_s = max(0.0, float(stats.get("p95_ms") or 0) / 1000.0)
         budget_s = float(fallback_s)
-        if int(stats.get("count") or 0) >= 20:
-            p95_s = max(0.0, float(stats.get("p95_ms") or 0) / 1000.0)
+        if sample_count >= 20:
             budget_s = max(budget_s, p95_s * 1.5)
 
         # A first-event timeout is right-censored: the actual latency is
         # greater than the time we waited. Success-only percentiles therefore
         # lock a slow model at the same failing threshold forever. Let recent
-        # censored samples raise the next budget while retaining a hard cap.
-        if int(stats.get("recent_timeout_count") or 0) > 0:
+        # censored samples raise the next budget only for genuinely slow models
+        # (observed p95 already >= 50% of fallback_s) so fast models and dead
+        # providers do not escalate past reverse-proxy read timeouts.
+        if (
+            int(stats.get("recent_timeout_count") or 0) > 0
+            and sample_count > 0
+            and p95_s >= float(fallback_s) * 0.5
+        ):
             timeout_floor_s = max(0.0, float(stats.get("timeout_floor_ms") or 0) / 1000.0)
             budget_s = max(budget_s, timeout_floor_s * 1.5)
 
@@ -4483,9 +4490,9 @@ def _record_transport_failure(
         attempt,
         # A slow or silent stream is a transport/latency failure, not proof
         # that this model, key and upstream format are incompatible. Keep the
-        # detailed attempt error below, but do not poison the compatibility
-        # circuit with a timing-dependent failure.
-        error_type=decision.error_type,
+        # detailed attempt error below, and report first_event_timeout so its
+        # dedicated cooldown policy prevents rapid retries into a hung key.
+        error_type="first_event_timeout" if before_first_event else decision.error_type,
     )
     _record_failed_attempt(
         request_id,

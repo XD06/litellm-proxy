@@ -30,6 +30,7 @@ _FAILURE_ERROR_TYPES = (
     "quota_or_balance",
     "server_error",
     "network_error",
+    "first_event_timeout",
     "provider_compat",
     "empty_visible_output",
     "client_error",
@@ -1354,7 +1355,7 @@ class RuntimeConfigManager:
                     raise ConfigValidationError("cooldown_s must be a non-empty object")
                 cooldowns = {}
                 for name, seconds in value.items():
-                    if name not in ("rate_limit", "server_error", "network_error", "key_invalid", "quota_or_balance"):
+                    if name not in ("rate_limit", "server_error", "network_error", "first_event_timeout", "key_invalid", "quota_or_balance"):
                         raise ConfigValidationError(f"unsupported cooldown field: {name}")
                     cooldowns[name] = self._bounded_int(seconds, f"cooldown_s.{name}", 0, 86400)
                 clean[key] = cooldowns

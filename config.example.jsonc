@@ -130,6 +130,8 @@
       "server_error": 10,
       // 网络错误（超时/断开/连接失败等）
       "network_error": 10,
+      // 流式首事件超时（避免对卡死供应商高频重试撞破反向代理超时）
+      "first_event_timeout": 60,
       // 401/403 之类 key 无效（建议较长）
       "key_invalid": 3600,
       // 402 余额/额度不足，建议长冷却，避免每次请求都先撞失败供应商
@@ -158,6 +160,12 @@
         "cooldown_scope": "key_provider",
         "cooldown_s": 10,
         "provider_cooldown_s": 10,
+        "disables_key": false
+      },
+      "first_event_timeout": {
+        "cooldown_scope": "key",
+        "cooldown_s": 60,
+        "provider_cooldown_s": 0,
         "disables_key": false
       },
       "provider_compat": { "cooldown_scope": "none", "cooldown_s": 0, "disables_key": false },

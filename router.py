@@ -6,7 +6,7 @@ import hashlib
 import random
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Generator, List, Optional, Tuple
 from urllib.parse import quote
@@ -47,6 +47,7 @@ class Attempt:
     canonical_model: str = ""
     compatibility_profile: str = "plain"
     key_fingerprint: str = ""
+    created_at: float = field(default_factory=time.time)
 
 
 GOOGLE_NATIVE_FORMAT = "google_generate"
@@ -99,6 +100,7 @@ class _KeyState:
     transient_fails: int = 0
     credential_fails: int = 0
     runtime_enabled: bool = True
+    last_failure_at: float = 0.0
 
     def available(self, now: float) -> bool:
         return self.runtime_enabled and now >= self.cooldown_until and now >= self.disabled_until
@@ -109,6 +111,7 @@ class _ProviderState:
     cooldown_until: float = 0.0
     rr_key: int = 0
     runtime_enabled: bool = True
+    last_failure_at: float = 0.0
 
     def available(self, now: float) -> bool:
         return self.runtime_enabled and now >= self.cooldown_until
@@ -520,17 +523,32 @@ class UpstreamRouter:
 
     def report_success(self, attempt: Attempt, *, latency_ms: Optional[float] = None) -> None:
         now = time.time()
+        attempt_started_at = float(getattr(attempt, "created_at", 0.0) or 0.0)
         with self._lock:
             ks = self._keys_state.get((attempt.provider, attempt.key_index))
             if ks:
-                ks.cooldown_until = 0.0
-                ks.disabled_until = 0.0
-                ks.fails = 0
-                ks.transient_fails = 0
-                ks.credential_fails = 0
+                stale_key_success = bool(
+                    not ks.available(now)
+                    and ks.last_failure_at > 0
+                    and attempt_started_at > 0
+                    and attempt_started_at < ks.last_failure_at
+                )
+                if not stale_key_success:
+                    ks.cooldown_until = 0.0
+                    ks.disabled_until = 0.0
+                    ks.fails = 0
+                    ks.transient_fails = 0
+                    ks.credential_fails = 0
             ps = self._providers_state.get(attempt.provider)
             if ps:
-                ps.cooldown_until = 0.0
+                stale_provider_success = bool(
+                    not ps.available(now)
+                    and ps.last_failure_at > 0
+                    and attempt_started_at > 0
+                    and attempt_started_at < ps.last_failure_at
+                )
+                if not stale_provider_success:
+                    ps.cooldown_until = 0.0
             self._compatibility_state.pop(self._compatibility_key(attempt), None)
             lm = self._live_metrics.get(attempt.provider)
             previous = self._live_penalty(lm, now)
@@ -604,7 +622,7 @@ class UpstreamRouter:
         cooldown_s = int(failure_policy.get("cooldown_s") or 0)
         disable_key = bool(failure_policy.get("disables_key", False))
         provider_cooldown_s = int(failure_policy.get("provider_cooldown_s") or 0)
-        transient_key_failure = error_type in ("server_error", "network_error", "unknown") and cooldown_scope in ("key", "key_provider")
+        transient_key_failure = error_type in ("server_error", "network_error", "first_event_timeout", "unknown") and cooldown_scope in ("key", "key_provider")
 
         # Model/schema client errors are request-specific, not key-health failures.
         # Unless an operator explicitly overrides the policy, do not mutate the
@@ -643,15 +661,19 @@ class UpstreamRouter:
             until = now + max(0, cooldown_s)
             if disable_key:
                 ks.disabled_until = max(ks.disabled_until, until)
+                ks.last_failure_at = max(ks.last_failure_at, now)
             elif not suppressed:
                 ks.cooldown_until = max(ks.cooldown_until, until)
+                if cooldown_s > 0:
+                    ks.last_failure_at = max(ks.last_failure_at, now)
 
             # 429 is usually key/quota scoped. Do not cool down the whole provider,
             # otherwise providers with multiple keys will never get a chance to rotate.
             if provider_cooldown_s > 0 and http_status not in (400, 401, 403):
                 ps = self._providers_state.setdefault(attempt.provider, _ProviderState())
                 ps.cooldown_until = max(ps.cooldown_until, now + provider_cooldown_s)
-            if error_type in ("server_error", "network_error", "unknown", "rate_limited", "quota_or_balance"):
+                ps.last_failure_at = max(ps.last_failure_at, now)
+            if error_type in ("server_error", "network_error", "first_event_timeout", "unknown", "rate_limited", "quota_or_balance"):
                 lm = self._live_metrics.get(attempt.provider)
                 previous = self._live_penalty(lm, now)
                 if lm is None:
@@ -727,7 +749,7 @@ class UpstreamRouter:
         """
         ladder = self._key_ladder
         if fail_count <= len(ladder):
-            return ladder[fail_count - 1], False
+            return max(ladder[fail_count - 1], int(fallback_cooldown_s or 0)), False
         return max(int(fallback_cooldown_s or ladder[-1] or 3600), 3600), True
 
     def first_healthy_provider(self) -> Optional[str]:
@@ -809,6 +831,7 @@ class UpstreamRouter:
         with self._lock:
             ps = self._providers_state.setdefault(provider, _ProviderState())
             ps.cooldown_until = 0.0
+            ps.last_failure_at = 0.0
             # Operator-facing "restore routing" action. Card cooldown state is
             # usually key-derived, so reset every key of this provider too:
             # cooldowns, credential disables and failure counters.
@@ -821,6 +844,7 @@ class UpstreamRouter:
                 ks.fails = 0
                 ks.transient_fails = 0
                 ks.credential_fails = 0
+                ks.last_failure_at = 0.0
             # Also clear any compatibility circuits for this provider so that
             # the dashboard "clear cooldown" action fully restores routing.
             to_remove = [
@@ -924,6 +948,7 @@ class UpstreamRouter:
                 ks.fails = 0
                 ks.transient_fails = 0
                 ks.credential_fails = 0
+                ks.last_failure_at = 0.0
             # Also clear compatibility circuits for the affected key(s) so that
             # the dashboard "clear key state" action fully restores routing.
             target_hints = {

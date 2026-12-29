@@ -1155,7 +1155,7 @@ import {
           // Ignore URL update failures; the session can still proceed.
         }
       }
-      setView(loadSavedView());
+      setView(loadSavedView(), { skipFetch: true });
       renderAll();
       await refreshAll({ quiet: true });
       startTimer();
@@ -1666,25 +1666,46 @@ import {
     return `<span class="model-price-tip" data-tip="${escapeHtml(tip)}" tabindex="0" aria-label="${escapeHtml(t("misc.pricing_for", { model: modelName }))}">${iconSvg("info")}</span>`;
   }
 
-  async function refreshModelPricing(modelNames) {
+  async function refreshModelPricing() {
     const sequence = ++pricingFetchSequence;
-    const batches = [];
-    for (let index = 0; index < modelNames.length; index += MODEL_PRICING_BATCH_SIZE) {
-      batches.push(modelNames.slice(index, index + MODEL_PRICING_BATCH_SIZE));
-    }
-    const responses = await Promise.all(
-      batches.map((batch) => apiGet(`/-/admin/model-pricing?models=${encodeURIComponent(batch.join(","))}`)),
-    );
+    const response = await apiGet("/-/admin/model-pricing");
     if (sequence !== pricingFetchSequence) return;
-    const merged = {};
-    responses.forEach((response) => {
-      Object.assign(merged, response?.pricing || {});
-    });
+    const merged = response?.pricing || {};
     const nextSignature = runtimeSignature(merged);
     const previousSignature = runtimeSignature(state.data.pricing || {});
     state.data.pricing = merged;
     if (nextSignature !== previousSignature) {
       try { renderAll(); } catch (_e) { /* enrichment must not interrupt the dashboard */ }
+    }
+  }
+
+  function ensureModelPricingLoaded() {
+    const pricingExpired = !_lastPricingFetchedAt || Date.now() - _lastPricingFetchedAt >= MODEL_PRICING_REFRESH_MS;
+    if (!pricingExpired || _pricingFetchInFlight) return;
+    _lastPricingFetchedAt = Date.now();
+    _pricingFetchInFlight = true;
+    refreshModelPricing()
+      .catch(() => {
+        // A failed enrichment request must be retryable on the next refresh;
+        // preserve the last known prices while doing so.
+        _lastPricingFetchedAt = 0;
+      })
+      .finally(() => { _pricingFetchInFlight = false; });
+  }
+
+  let _conversionDiagRecordsInFlight = false;
+  async function ensureConversionDiagRecords({ force = false } = {}) {
+    if (!state.adminKey) return;
+    if (!force && (state.data.conversionDiagRecords || _conversionDiagRecordsInFlight)) return;
+    _conversionDiagRecordsInFlight = true;
+    try {
+      const payload = await apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
+      state.data.conversionDiagRecords = payload;
+      renderConversionDiagRecords();
+    } catch (_err) {
+      // Best-effort diagnostics list; summary status stays visible.
+    } finally {
+      _conversionDiagRecordsInFlight = false;
     }
   }
 
@@ -1713,7 +1734,11 @@ import {
         ["conversionDiagnostics", () => apiGet("/-/admin/conversion-diagnostics")],
         ["conversionDiagRecords", () => apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true })],
       ];
+      const includeDiagRecords = Array.isArray(domains)
+        ? domains.includes("conversionDiagRecords")
+        : state.view === "config" && state.configTab === "advanced";
       const selectedEntries = (domains ? entries.filter(([name]) => domains.includes(name)) : entries)
+        .filter(([name]) => (name !== "conversionDiagRecords" || includeDiagRecords))
         .filter(([name]) => !(protectedAtStart && STATIC_CONFIG_DOMAINS.has(name)));
       if (!selectedEntries.length) {
         setConnection(true, `Updated ${new Date().toLocaleTimeString()}`);
@@ -2007,9 +2032,9 @@ import {
       const view = state.view || "overview";
       const needTimeseries = !quiet || view === "overview" || state.forceTimeseriesFetch;
       const needRequests = !quiet || view === "requests" || state.forceRequestsFetch;
-      // The full recent-request ring is large. Fetch it on first load, manual
-      // refresh, or an explicit invalidation — not on every 5s overview poll.
-      const needRecentRing = !quiet || !state.data.metricsFull || state.forceRequestsFetch;
+      // The full recent-request ring is large. Fetch it only on the overview
+      // view on first load, manual refresh, or explicit invalidation.
+      const needRecentRing = view === "overview" && (!quiet || !state.data.metricsFull || state.forceRequestsFetch);
       const needStaticAdminData = staticData || !quiet || !state.data.status || !state.data.config;
       if (needStaticAdminData && !state.data.config) state.staticDataState = "loading";
       state.forceTimeseriesFetch = false;
@@ -2029,7 +2054,9 @@ import {
         fetches.overlay = apiGet("/-/admin/config/overlay", { cache: true });
         fetches.audit = apiGet("/-/admin/audit?limit=12", { cache: true });
         fetches.conversionDiagnostics = apiGet("/-/admin/conversion-diagnostics");
-        fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
+        if (view === "config" && state.configTab === "advanced") {
+          fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
+        }
       }
       if (needRecentRing) fetches.metricsFull = apiGet("/-/admin/metrics/full");
       if (needTimeseries) fetches.timeseries = apiGet(timeseriesPath());
@@ -2092,33 +2119,16 @@ import {
       // invalidate together instead of deep-comparing payloads on each render.
       state.data.version = Number(state.data.version || 0) + 1;
 
-      // Batch-fetch cached pricing for every model currently in view. This is
-      // read-only enrichment, so it runs in the background and never delays
-      // the main render. The expiry matters when a prior request observed a
-      // cache miss and AA writes the summary shortly afterward.
-      try {
-        const modelNames = collectModelNames(state.data.status, state.data.config);
-        const pricingKey = modelNames.join(",");
-        const pricingExpired = Date.now() - _lastPricingFetchedAt >= MODEL_PRICING_REFRESH_MS;
-        if (modelNames.length && (pricingKey !== _lastPricingKey || pricingExpired) && !_pricingFetchInFlight) {
-          _lastPricingKey = pricingKey;
-          _lastPricingFetchedAt = Date.now();
-          _pricingFetchInFlight = true;
-          refreshModelPricing(modelNames)
-            .catch(() => {
-              // A failed enrichment request must be retryable on the next
-              // refresh; preserve the last known prices while doing so.
-              _lastPricingFetchedAt = 0;
-            })
-            .finally(() => { _pricingFetchInFlight = false; });
-        } else if (!modelNames.length) {
-          state.data.pricing = {};
+      // Batch-fetch cached pricing only when the providers view is active.
+      // This is read-only enrichment backed by a single local catalog request.
+      if (view === "providers") {
+        try {
+          ensureModelPricingLoaded();
+        } catch (e) {
+          // Pricing is best-effort enrichment; never block the dashboard on it.
+          state.data.pricing = state.data.pricing || {};
           _lastPricingFetchedAt = 0;
         }
-      } catch (e) {
-        // Pricing is best-effort enrichment; never block the dashboard on it.
-        state.data.pricing = state.data.pricing || {};
-        _lastPricingFetchedAt = 0;
       }
 
       renderAll();
@@ -2428,6 +2438,8 @@ import {
     if (normalized === "models") {
       if (state.statisticsView === "models") loadModelUsage();
       else loadUsageStatistics();
+    } else if (normalized === "advanced") {
+      ensureConversionDiagRecords();
     }
     try {
       localStorage.setItem("proxyConsoleConfigTab", normalized);
@@ -14805,7 +14817,7 @@ import {
     return "dot";
   }
 
-  function setView(view) {
+  function setView(view, { skipFetch = false } = {}) {
     const nextView = views[view] ? view : "overview";
     const viewChanged = nextView !== state.view;
     // Clear dirty state when switching views — the user is leaving the current
@@ -14843,10 +14855,17 @@ import {
     // When entering a view whose heavy data may be stale (not polled while the
     // user was elsewhere), force a one-shot fetch of that payload so the view
     // shows fresh data immediately instead of waiting for the next tick.
-    if (nextView === "overview" || nextView === "requests" || nextView === "providers") {
-      refreshRuntimeData({ forceViewData: true });
-    } else if (nextView === "playground") {
-      pgLoadModels();
+    if (!skipFetch) {
+      if (nextView === "overview" || nextView === "requests" || nextView === "providers") {
+        refreshRuntimeData({ forceViewData: true });
+      } else if (nextView === "playground") {
+        pgLoadModels();
+      }
+      if (nextView === "providers") {
+        ensureModelPricingLoaded();
+      } else if (nextView === "config" && state.configTab === "advanced") {
+        ensureConversionDiagRecords();
+      }
     }
     closeMobileSettings();
   }
@@ -15536,6 +15555,7 @@ import {
       try {
         await apiPost("/-/admin/conversion-diagnostics/clear", { confirm: "clear_conversion_diagnostics" });
         state.data.conversionDiagnostics = await apiGet("/-/admin/conversion-diagnostics");
+        state.data.conversionDiagRecords = { items: [] };
         renderConversionDiagnostics();
         setNotice(t("notice.diagnostics_cleared"), "ok");
       } catch (err) {

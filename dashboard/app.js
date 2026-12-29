@@ -9009,11 +9009,9 @@
 				console.table(rows);
 			}
 		};
-		var _lastPricingKey = "";
 		var _lastPricingFetchedAt = 0;
 		var _pricingFetchInFlight = false;
 		var pricingFetchSequence = 0;
-		var MODEL_PRICING_BATCH_SIZE = 80;
 		var MODEL_PRICING_REFRESH_MS = 3e4;
 		var _capabilityFollowUpTimer = null;
 		var _lastModelsVersion = null;
@@ -9990,7 +9988,7 @@
 					url.searchParams.delete("admin_key");
 					window.history.replaceState(null, "", url.toString());
 				} catch (_err) {}
-				setView(loadSavedView());
+				setView(loadSavedView(), { skipFetch: true });
 				renderAll();
 				await refreshAll({ quiet: true });
 				startTimer();
@@ -10431,28 +10429,6 @@
 				});
 			});
 		}
-		function collectModelNames(status, config) {
-			const names = /* @__PURE__ */ new Set();
-			const caps = status?.models?.providers || {};
-			Object.values(caps).forEach((entry) => {
-				if (!entry || typeof entry !== "object") return;
-				(entry.models || []).forEach((m) => m && names.add(String(m)));
-				Object.entries(entry.canonical_map || {}).forEach(([k, v]) => {
-					if (k) names.add(String(k));
-					if (v) names.add(String(v));
-				});
-			});
-			const maps = config?.models?.provider_model_map || {};
-			Object.values(maps).forEach((map) => {
-				if (map && typeof map === "object") Object.entries(map).forEach(([k, v]) => {
-					if (k) names.add(String(k));
-					if (v) names.add(String(v));
-				});
-			});
-			(config?.models?.routes && Object.keys(config.models.routes) || []).forEach((m) => m && names.add(String(m)));
-			(status?.models?.union_model_ids || []).forEach((m) => m && names.add(String(m)));
-			return Array.from(names).filter(Boolean).sort();
-		}
 		function lookupPricing(modelName) {
 			const pricing = state.data.pricing || {};
 			if (!modelName) return null;
@@ -10486,22 +10462,40 @@
 			if (entry.blended_per_million !== null && entry.blended_per_million !== void 0) lines.push(`${t("pricing.blended")} ${fmtCost(entry.blended_per_million)}/M`);
 			return `<span class="model-price-tip" data-tip="${escapeHtml(lines.join(" · "))}" tabindex="0" aria-label="${escapeHtml(t("misc.pricing_for", { model: modelName }))}">${iconSvg("info")}</span>`;
 		}
-		async function refreshModelPricing(modelNames) {
+		async function refreshModelPricing() {
 			const sequence = ++pricingFetchSequence;
-			const batches = [];
-			for (let index = 0; index < modelNames.length; index += MODEL_PRICING_BATCH_SIZE) batches.push(modelNames.slice(index, index + MODEL_PRICING_BATCH_SIZE));
-			const responses = await Promise.all(batches.map((batch) => apiGet(`/-/admin/model-pricing?models=${encodeURIComponent(batch.join(","))}`)));
+			const response = await apiGet("/-/admin/model-pricing");
 			if (sequence !== pricingFetchSequence) return;
-			const merged = {};
-			responses.forEach((response) => {
-				Object.assign(merged, response?.pricing || {});
-			});
+			const merged = response?.pricing || {};
 			const nextSignature = runtimeSignature(merged);
 			const previousSignature = runtimeSignature(state.data.pricing || {});
 			state.data.pricing = merged;
 			if (nextSignature !== previousSignature) try {
 				renderAll();
 			} catch (_e) {}
+		}
+		function ensureModelPricingLoaded() {
+			if (!(!_lastPricingFetchedAt || Date.now() - _lastPricingFetchedAt >= MODEL_PRICING_REFRESH_MS) || _pricingFetchInFlight) return;
+			_lastPricingFetchedAt = Date.now();
+			_pricingFetchInFlight = true;
+			refreshModelPricing().catch(() => {
+				_lastPricingFetchedAt = 0;
+			}).finally(() => {
+				_pricingFetchInFlight = false;
+			});
+		}
+		var _conversionDiagRecordsInFlight = false;
+		async function ensureConversionDiagRecords({ force = false } = {}) {
+			if (!state.adminKey) return;
+			if (!force && (state.data.conversionDiagRecords || _conversionDiagRecordsInFlight)) return;
+			_conversionDiagRecordsInFlight = true;
+			try {
+				const payload = await apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
+				state.data.conversionDiagRecords = payload;
+				renderConversionDiagRecords();
+			} catch (_err) {} finally {
+				_conversionDiagRecordsInFlight = false;
+			}
 		}
 		var _staticRefreshInFlight = false;
 		var _staticRefreshWanted = false;
@@ -10527,7 +10521,8 @@
 					["conversionDiagnostics", () => apiGet("/-/admin/conversion-diagnostics")],
 					["conversionDiagRecords", () => apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true })]
 				];
-				const selectedEntries = (domains ? entries.filter(([name]) => domains.includes(name)) : entries).filter(([name]) => !(protectedAtStart && STATIC_CONFIG_DOMAINS.has(name)));
+				const includeDiagRecords = Array.isArray(domains) ? domains.includes("conversionDiagRecords") : state.view === "config" && state.configTab === "advanced";
+				const selectedEntries = (domains ? entries.filter(([name]) => domains.includes(name)) : entries).filter(([name]) => name !== "conversionDiagRecords" || includeDiagRecords).filter(([name]) => !(protectedAtStart && STATIC_CONFIG_DOMAINS.has(name)));
 				if (!selectedEntries.length) {
 					setConnection(true, `Updated ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`);
 					return false;
@@ -10767,7 +10762,7 @@
 					const view = state.view || "overview";
 					const needTimeseries = !quiet || view === "overview" || state.forceTimeseriesFetch;
 					const needRequests = !quiet || view === "requests" || state.forceRequestsFetch;
-					const needRecentRing = !quiet || !state.data.metricsFull || state.forceRequestsFetch;
+					const needRecentRing = view === "overview" && (!quiet || !state.data.metricsFull || state.forceRequestsFetch);
 					const needStaticAdminData = staticData || !quiet || !state.data.status || !state.data.config;
 					if (needStaticAdminData && !state.data.config) state.staticDataState = "loading";
 					state.forceTimeseriesFetch = false;
@@ -10786,7 +10781,7 @@
 						fetches.overlay = apiGet("/-/admin/config/overlay", { cache: true });
 						fetches.audit = apiGet("/-/admin/audit?limit=12", { cache: true });
 						fetches.conversionDiagnostics = apiGet("/-/admin/conversion-diagnostics");
-						fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
+						if (view === "config" && state.configTab === "advanced") fetches.conversionDiagRecords = apiGet("/-/admin/conversion-diagnostics/records?limit=20", { cache: true });
 					}
 					if (needRecentRing) fetches.metricsFull = apiGet("/-/admin/metrics/full");
 					if (needTimeseries) fetches.timeseries = apiGet(timeseriesPath());
@@ -10825,23 +10820,8 @@
 						} catch (_e) {}
 					}
 					state.data.version = Number(state.data.version || 0) + 1;
-					try {
-						const modelNames = collectModelNames(state.data.status, state.data.config);
-						const pricingKey = modelNames.join(",");
-						const pricingExpired = Date.now() - _lastPricingFetchedAt >= MODEL_PRICING_REFRESH_MS;
-						if (modelNames.length && (pricingKey !== _lastPricingKey || pricingExpired) && !_pricingFetchInFlight) {
-							_lastPricingKey = pricingKey;
-							_lastPricingFetchedAt = Date.now();
-							_pricingFetchInFlight = true;
-							refreshModelPricing(modelNames).catch(() => {
-								_lastPricingFetchedAt = 0;
-							}).finally(() => {
-								_pricingFetchInFlight = false;
-							});
-						} else if (!modelNames.length) {
-							state.data.pricing = {};
-							_lastPricingFetchedAt = 0;
-						}
+					if (view === "providers") try {
+						ensureModelPricingLoaded();
 					} catch (e) {
 						state.data.pricing = state.data.pricing || {};
 						_lastPricingFetchedAt = 0;
@@ -11065,6 +11045,7 @@
 			el("configView")?.classList.toggle("is-model-data", normalized === "models");
 			if (normalized === "models") if (state.statisticsView === "models") loadModelUsage();
 			else loadUsageStatistics();
+			else if (normalized === "advanced") ensureConversionDiagRecords();
 			try {
 				localStorage.setItem("proxyConsoleConfigTab", normalized);
 			} catch (_e) {}
@@ -22094,7 +22075,7 @@
 			if (outcome === "no_attempts") return "info";
 			return "dot";
 		}
-		function setView(view) {
+		function setView(view, { skipFetch = false } = {}) {
 			const nextView = views[view] ? view : "overview";
 			const viewChanged = nextView !== state.view;
 			if (viewChanged) {
@@ -22119,8 +22100,12 @@
 			el(`${nextView}View`)?.classList.add("is-active");
 			if (viewChanged) window.scrollTo(0, 0);
 			renderAll();
-			if (nextView === "overview" || nextView === "requests" || nextView === "providers") refreshRuntimeData({ forceViewData: true });
-			else if (nextView === "playground") pgLoadModels();
+			if (!skipFetch) {
+				if (nextView === "overview" || nextView === "requests" || nextView === "providers") refreshRuntimeData({ forceViewData: true });
+				else if (nextView === "playground") pgLoadModels();
+				if (nextView === "providers") ensureModelPricingLoaded();
+				else if (nextView === "config" && state.configTab === "advanced") ensureConversionDiagRecords();
+			}
 			closeMobileSettings();
 		}
 		function captureMobileAnchor(id) {
@@ -22708,6 +22693,7 @@
 				try {
 					await apiPost("/-/admin/conversion-diagnostics/clear", { confirm: "clear_conversion_diagnostics" });
 					state.data.conversionDiagnostics = await apiGet("/-/admin/conversion-diagnostics");
+					state.data.conversionDiagRecords = { items: [] };
 					renderConversionDiagnostics();
 					setNotice(t("notice.diagnostics_cleared"), "ok");
 				} catch (err) {

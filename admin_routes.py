@@ -650,6 +650,10 @@ class AdminRoutesMixin:
                             if k and k not in fast_lookup:
                                 fast_lookup[k] = slug
 
+                    resolve_pool = dict(models_map)
+                    for _s in cached_slugs:
+                        resolve_pool.setdefault(_s, "")
+
                     def fast_resolve(query):
                         q = (query or "").strip().lower()
                         if not q:
@@ -680,10 +684,7 @@ class AdminRoutesMixin:
                             from artificial_analysis_api.index import (
                                 resolve_deterministic as _aa_resolve_det,
                             )
-                            _pool = dict(models_map)
-                            for _s in cached_slugs:
-                                _pool.setdefault(_s, "")
-                            _slug, _kind = _aa_resolve_det(_pool, query)
+                            _slug, _kind = _aa_resolve_det(resolve_pool, query)
                             if _slug:
                                 return _slug
                         except Exception:

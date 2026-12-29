@@ -136,6 +136,30 @@ class TimeoutBudgetTests(unittest.TestCase):
 
         self.assertEqual(budget, 52.5)
 
+    def test_adaptive_first_event_budget_ignores_timeout_floor_for_fast_model(self):
+        budget = sse2json._adaptive_first_event_budget(
+            {},
+            "reasoning",
+            "rundao",
+            "qwen3.8-flash",
+            self.Stats(20, 3500, recent_timeout_count=2, timeout_floor_ms=45000),
+            45,
+        )
+
+        self.assertEqual(budget, 45.0)
+
+    def test_adaptive_first_event_budget_ignores_timeout_floor_without_successes(self):
+        budget = sse2json._adaptive_first_event_budget(
+            {},
+            "reasoning",
+            "dead-provider",
+            "qwen3.8-flash",
+            self.Stats(0, 0, recent_timeout_count=2, timeout_floor_ms=45000),
+            45,
+        )
+
+        self.assertEqual(budget, 45.0)
+
 
 if __name__ == "__main__":
     unittest.main()

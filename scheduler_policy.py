@@ -196,6 +196,16 @@ def failure_policy_for_error_type(
             "provider_cooldown_s": 0,
         }
         return _apply_failure_policy_override(base, override, allow_retry_after=True)
+    if error_type == "first_event_timeout":
+        cooldown_s = _cooldown_s(config, "first_event_timeout", 60)
+        base = {
+            "error_type": error_type,
+            "cooldown_scope": "key",
+            "cooldown_s": cooldown_s,
+            "disables_key": False,
+            "provider_cooldown_s": 0,
+        }
+        return _apply_failure_policy_override(base, override, allow_retry_after=True)
     if error_type == "network_error":
         cooldown_s = _cooldown_s(config, "network_error", 10)
         base = {
@@ -429,6 +439,7 @@ def policy_snapshot(config: Dict[str, Any]) -> Dict[str, Any]:
                 "quota_or_balance",
                 "server_error",
                 "network_error",
+                "first_event_timeout",
                 "provider_compat",
                 "empty_visible_output",
                 "client_error",

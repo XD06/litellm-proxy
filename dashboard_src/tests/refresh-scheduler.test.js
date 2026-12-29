@@ -33,8 +33,8 @@ assert.match(
 );
 assert.match(
   source,
-  /const needRecentRing = !quiet \|\| !state\.data\.metricsFull \|\| state\.forceRequestsFetch/,
-  'full recent ring must not be fetched on every quiet overview poll',
+  /const needRecentRing = view === "overview" && \(!quiet \|\| !state\.data\.metricsFull \|\| state\.forceRequestsFetch\)/,
+  'full recent ring must only be fetched for overview and not on every quiet poll',
 );
 assert.match(
   source,

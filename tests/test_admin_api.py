@@ -4447,6 +4447,25 @@ class ModelPricingEndpointTests(unittest.TestCase):
         self.assertTrue(entry["available"])
         self.assertEqual(entry["slug"], "deepseek-v4-flash")
 
+    def test_model_pricing_without_query_returns_cached_catalog(self):
+        import admin_routes
+        import artificial_analysis_api
+
+        aa = artificial_analysis_api.aa
+        admin_routes._MODEL_PRICING_CACHE.clear()
+        with patch.object(sse2json, "CONFIG", self.cfg), \
+             patch.object(aa._index, "_models", {"deepseek-v4-flash": "DeepSeek V4 Flash"}), \
+             patch.object(aa._index, "load_local", lambda: True), \
+             patch.object(aa._cache, "list_slugs", return_value=["deepseek-v4-flash", "qwen3-8-flash-next"]), \
+             patch.object(aa._cache, "get", side_effect=lambda slug: {
+                 "pricing": {"input": 0.14, "output": 0.28, "cache_hit": 0.014}
+             } if slug == "deepseek-v4-flash" else None):
+            status, body = self._get("/-/admin/model-pricing")
+
+        self.assertEqual(status, 200)
+        self.assertTrue(body["pricing"]["deepseek-v4-flash"]["available"])
+        self.assertFalse(body["pricing"]["qwen3-8-flash-next"]["available"])
+
 
 if __name__ == "__main__":
     unittest.main()

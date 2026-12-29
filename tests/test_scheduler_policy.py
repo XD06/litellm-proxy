@@ -250,6 +250,15 @@ class SchedulerPolicyTests(unittest.TestCase):
         self.assertEqual(decision.reason, "timeout")
         self.assertEqual(decision.cooldown_scope, "key")
 
+    def test_first_event_timeout_policy_defaults_to_60s_key_cooldown(self):
+        policy = scheduler_policy.failure_policy_for_error_type({}, "first_event_timeout")
+        snap = scheduler_policy.policy_snapshot(cfg())
+
+        self.assertEqual(policy["cooldown_scope"], "key")
+        self.assertEqual(policy["cooldown_s"], 60)
+        self.assertFalse(policy["disables_key"])
+        self.assertEqual(snap["failure_policies"]["first_event_timeout"]["cooldown_s"], 60)
+
     def test_policy_snapshot_exposes_rules_for_admin(self):
         snap = scheduler_policy.policy_snapshot(cfg())
 

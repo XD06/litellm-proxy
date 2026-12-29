@@ -2224,6 +2224,92 @@ class RouterTests(unittest.TestCase):
         self.assertEqual([a.provider for a in fallback], ["beta", "beta"])
         self.assertEqual(recovered[0].provider, "alpha")
 
+    def test_first_event_timeout_uses_60s_minimum_cooldown_and_escalates(self):
+        cfg = base_config()
+        cfg["retry"]["key_failure_ladder_s"] = [10, 60, 3600]
+        router = UpstreamRouter(cfg)
+        failed_attempt = Attempt(
+            request_id="req-fet",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="qwen3.8-flash",
+            upstream_format="chat_completions",
+        )
+
+        res1 = router.report_failure(failed_attempt, error_type="first_event_timeout")
+        first = router.snapshot()["providers"]["alpha"]["keys"][0]
+        self.assertGreaterEqual(res1["cooldown_s"], 60)
+        self.assertGreaterEqual(first["cooldown_remaining_s"], 55)
+        self.assertEqual(first["disabled_remaining_s"], 0)
+
+        router.report_failure(failed_attempt, error_type="first_event_timeout")
+        router.report_failure(failed_attempt, error_type="first_event_timeout")
+        third = router.snapshot()["providers"]["alpha"]["keys"][0]
+        self.assertGreaterEqual(third["cooldown_remaining_s"], 3500)
+
+    def test_stale_inflight_success_does_not_clear_newer_failure_cooldown(self):
+        import time
+
+        cfg = base_config()
+        cfg["retry"]["key_failure_ladder_s"] = [10, 60, 3600]
+        router = UpstreamRouter(cfg)
+        t0 = time.time() - 5.0
+        attempt_a = Attempt(
+            request_id="req-a",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="qwen3.8-flash",
+            upstream_format="chat_completions",
+            created_at=t0,
+        )
+        attempt_b = Attempt(
+            request_id="req-b",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="qwen3.8-flash",
+            upstream_format="chat_completions",
+            created_at=t0 + 1.0,
+        )
+
+        router.report_failure(attempt_b, error_type="first_event_timeout")
+        # Attempt A started before attempt B failed; its late success must not wipe cooldown.
+        router.report_success(attempt_a, latency_ms=2700)
+        after_stale = router.snapshot()["providers"]["alpha"]["keys"][0]
+        self.assertFalse(after_stale["available"])
+        self.assertGreaterEqual(after_stale["cooldown_remaining_s"], 55)
+        self.assertEqual(after_stale["transient_fails"], 1)
+
+        # A newer attempt started after the failure clears cooldown when it succeeds.
+        attempt_c = Attempt(
+            request_id="req-c",
+            attempt_no=1,
+            provider="alpha",
+            key_index=0,
+            key="alpha-key",
+            url="https://alpha.example/v1/chat/completions",
+            headers={},
+            provider_model="qwen3.8-flash",
+            upstream_format="chat_completions",
+            created_at=time.time() + 1.0,
+        )
+        router.report_success(attempt_c, latency_ms=2700)
+        after_fresh = router.snapshot()["providers"]["alpha"]["keys"][0]
+        self.assertTrue(after_fresh["available"])
+        self.assertEqual(after_fresh["cooldown_remaining_s"], 0)
+        self.assertEqual(after_fresh["transient_fails"], 0)
+
     def test_configured_failure_policy_changes_router_cooldown_scope(self):
         cfg = base_config()
         cfg["retry"]["failure_policies"] = {
